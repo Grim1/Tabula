@@ -60,11 +60,28 @@ host\build\tabletdisplay.exe --list
 host\build\tabletdisplay.exe --display 1
 ```
 
-The host sets up `adb reverse`, launches the app on the tablet, and reconnects automatically after unplugging
-or when the tablet screen turns off.
+The host launches the app on the tablet and reconnects automatically after unplugging or when the tablet
+screen turns off.
+
+### Transport (`--transport auto|usb|adb`)
+
+* **USB network** (default when the tablet is rooted): the host uses adb + `su` to switch the tablet's USB mode
+  to "RNDIS network + adb" and to bring up an IPv6 link-local address on that interface. It then connects
+  straight to the app over TCP (port 47801). There is no DHCP and no gateway, so Windows routes no internet traffic
+  through the tablet, and no admin rights are needed on the PC. Switching the USB mode drops adb for a few seconds
+  the first time after plugging in.
+* **adb tunnel** (fallback; works on any device with USB debugging): `adb reverse tcp:47800`, the app connects
+  to it.
+
+`auto` tries the USB network first and falls back to the adb tunnel if the tablet isn't rooted or the setup
+fails. Tested: Tab S8+ (rooted) uses the USB network; Pixel 8 Pro (not rooted) falls back to the adb tunnel.
+
+The NCM USB mode doesn't work on this Samsung: it declares the whole device as a communications device, and
+Samsung's Windows driver then fails with Code 10, taking adb down too until a replug. Samsung's RNDIS mode
+(`04E8:6864`, the one USB tethering uses) works with their driver, including adb.
 
 Options: `--display N`, `--size WxH` (encode resolution), `--hevc`, `--bitrate KBPS` (default 40000),
-`--fps N`, `--no-adb`.
+`--fps N`, `--transport auto|usb|adb`, `--serial S` (which adb device, when several are attached), `--no-adb`.
 Diagnostics: `--pen-test` and `--pen-monitor SECONDS` open a window covering all monitors and log the pen
 events Windows delivers. Injected input can only land in that window. Set `TD_DEBUG=1` to log every
 incoming pen sample.
@@ -147,12 +164,17 @@ $env:TD_MOTION_TEST = "20"; hostuild	abletdisplay.exe
 
 Measured on 2026-11-30 (2800×1752 @ 120 Hz, RTX 5070 Ti → Tab S8+, adb transport):
 
-| Stage | H.264 40 Mbit/s | HEVC |
-|---|---|---|
-| Host: wait for 120 Hz slot + encode → sent | 8.3 ms (encode 5.4) | 8.1 ms (encode 4.9) |
-| adb USB tunnel | ~12 ms, p95 ~20 | ~11–15 ms |
-| Tablet decode | ~9 ms | ~8 ms |
-| **Present → decoded** | **~30 ms avg, p95 ~43** | **~27 ms, p95 ~44** |
+Average of 20 s of motion per run, in ms since Windows presented the frame:
+
+| Transport, codec | sent | arrived | decoded (avg) | decoded (p95) |
+|---|---|---|---|---|
+| adb tunnel, H.264 | 9.4 | 21.2 | 31.0 | 46.9 |
+| **USB network, H.264** | 8.5 | **13.1** | **22.5** | **36.4** |
+| adb tunnel, HEVC | 8.1 | 19.1 | 28.2 | 41.8 |
+| **USB network, HEVC** | 7.9 | **12.2** | **21.6** | **35.9** |
+
+"sent" is waiting for the next 120 Hz slot plus encoding (about 5 ms). Decoding takes about 9 ms. The USB network
+cuts the transfer from about 12 ms to about 4 ms. The adb tunnel also couldn't sustain 120 fps with H.264.
 
 On top of that comes up to one tablet refresh (8 ms) until it's on screen. The decoder's frame-rendered
 callback on this device only echoes timestamps, so that last step isn't measured.
@@ -161,9 +183,10 @@ Things found:
 * Windows composes an indirect display as fast as the driver takes frames (200+ fps). The host caps encoding
   at the tablet's refresh rate and always takes the newest frame. Without the cap it sent ~176 fps / 56 Mbit/s.
 * NVENC's speed preset (`TD_SPEED=0`) changed nothing measurable.
-* **adb is the largest and most erratic stage**: ping RTT goes from 3 ms idle to 20–35 ms while video is
-  flowing. The tablet supports USB NCM/RNDIS networking (`ncm.0` gadget function), which would allow plain TCP
-  over USB without adb.
+* adb was the largest and most erratic stage (ping RTT 3 ms idle, 20–35 ms while video flows). This led to
+  the USB network transport.
+* What's left: decoding (~9 ms), the 120 Hz slot wait (avg ~3 ms), and occasional spikes (max 70–90 ms) where
+  decoding falls behind. The read thread then waits on the decoder's input queue.
 
 ## Optimization ideas (later)
 

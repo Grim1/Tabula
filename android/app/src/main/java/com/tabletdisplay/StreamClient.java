@@ -12,7 +12,9 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
+import java.util.concurrent.TimeUnit;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
@@ -25,7 +27,8 @@ import java.util.concurrent.LinkedBlockingQueue;
  */
 final class StreamClient {
     static final String TAG = "TabletDisplay";
-    static final int PORT = 47800;
+    static final int PORT = 47800;         // adb tunnel: we connect to 127.0.0.1:PORT, adb forwards to the PC
+    static final int DIRECT_PORT = 47801;  // USB network (rooted setup): the PC connects to us
     static final int VERSION = 1;
 
     // host -> tablet
@@ -47,6 +50,9 @@ final class StreamClient {
     private volatile boolean running;
     private volatile boolean connected;
     private Thread netThread;
+    private Thread acceptThread;
+    private volatile ServerSocket server;
+    private final LinkedBlockingQueue<Socket> directQueue = new LinkedBlockingQueue<>();
     private volatile Socket socket;
     private final LinkedBlockingQueue<byte[]> outQueue = new LinkedBlockingQueue<>();
 
@@ -104,10 +110,43 @@ final class StreamClient {
         netThread = new Thread(this::netLoop, "td-net");
         netThread.setPriority(Thread.MAX_PRIORITY);
         netThread.start();
+        acceptThread = new Thread(this::acceptLoop, "td-accept");
+        acceptThread.start();
+    }
+
+    /** Direct connections from the PC over the USB network. A new one replaces the current session. */
+    private void acceptLoop() {
+        while (running) {
+            try (ServerSocket ss = new ServerSocket()) {
+                ss.setReuseAddress(true);
+                ss.bind(new InetSocketAddress(DIRECT_PORT));
+                server = ss;
+                while (running) {
+                    Socket s = ss.accept();
+                    s.setTcpNoDelay(true);
+                    s.setReceiveBufferSize(4 << 20);
+                    s.setSendBufferSize(256 << 10);
+                    Log.i(TAG, "direct connection from " + s.getRemoteSocketAddress());
+                    Socket old;
+                    while ((old = directQueue.poll()) != null) try { old.close(); } catch (IOException ignored) { }
+                    Socket current = socket;
+                    directQueue.offer(s);
+                    // End the current session (or adb connect attempt) so netLoop picks this one up.
+                    if (current != null) try { current.close(); } catch (IOException ignored) { }
+                }
+            } catch (IOException e) {
+                if (running) {
+                    Log.w(TAG, "direct listener: " + e);
+                    SystemClock.sleep(1000);
+                }
+            }
+        }
     }
 
     void stop() {
         running = false;
+        ServerSocket ss = server;
+        if (ss != null) try { ss.close(); } catch (IOException ignored) { }
         closeSocket();
         if (netThread != null) {
             netThread.interrupt();
@@ -136,23 +175,35 @@ final class StreamClient {
 
     private void netLoop() {
         while (running) {
-            Socket s = new Socket();
+            Socket s = directQueue.poll();
             try {
-                listener.onStatus("Waiting for PC host on USB…\n(run tabletdisplay.exe on the PC)", false);
-                s.setTcpNoDelay(true);
-                s.setReceiveBufferSize(4 << 20);
-                s.setSendBufferSize(256 << 10);
-                s.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
+                if (s == null) {
+                    // No direct connection waiting: try the adb tunnel.
+                    listener.onStatus("Waiting for PC host on USB…\n(run tabletdisplay.exe on the PC)", false);
+                    s = new Socket();
+                    s.setTcpNoDelay(true);
+                    s.setReceiveBufferSize(4 << 20);
+                    s.setSendBufferSize(256 << 10);
+                    socket = s;
+                    s.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
+                }
                 socket = s;
                 runSession(s);
             } catch (IOException e) {
                 if (running) Log.i(TAG, "connection ended: " + e);
             } finally {
                 connected = false;
-                closeSocket();
+                if (s != null) try { s.close(); } catch (IOException ignored) { }
+                if (socket == s) socket = null;
                 releaseDecoder();
             }
-            if (running) SystemClock.sleep(500);
+            // Wait a little before retrying, but wake up at once for a direct connection.
+            if (running && directQueue.isEmpty()) {
+                try {
+                    Socket d = directQueue.poll(500, TimeUnit.MILLISECONDS);
+                    if (d != null) directQueue.offer(d);
+                } catch (InterruptedException ignored) { }
+            }
         }
     }
 

@@ -23,6 +23,7 @@
 #include "encoder.h"
 #include "inject.h"
 #include "protocol.h"
+#include "usb_link.h"
 #include "virtual_monitor.h"
 
 namespace {
@@ -35,6 +36,7 @@ struct Options {
     bool hevc = false;
     bool adb = true;
     bool virtualMonitor = true;
+    enum class Transport { Auto, Usb, Adb } transport = Transport::Auto;
     bool list = false;
     bool penTest = false;
     int penMonitor = 0;
@@ -516,6 +518,9 @@ void usage() {
         "  --bitrate KBPS    target bitrate in kbit/s (default 40000)\n"
         "  --hevc            use HEVC instead of H.264\n"
         "  --no-adb          don't run 'adb reverse' / launch the app\n"
+        "  --serial S        adb serial of the device to use (default: the only/first one)\n"
+        "  --transport T     auto (default): direct USB network if the tablet is rooted, else adb tunnel;\n"
+        "                    usb: direct USB network only; adb: adb tunnel only\n"
         "  --no-virtual      don't create the virtual monitor (stream an existing one)");
 }
 
@@ -622,6 +627,13 @@ int main(int argc, char** argv) {
         else if (a == "--hevc") opt.hevc = true;
         else if (a == "--no-adb") opt.adb = false;
         else if (a == "--no-virtual") opt.virtualMonitor = false;
+        else if (a == "--serial") _putenv_s("ANDROID_SERIAL", next());
+        else if (a == "--transport") {
+            std::string t = next();
+            if (t == "usb") opt.transport = Options::Transport::Usb;
+            else if (t == "adb") opt.transport = Options::Transport::Adb;
+            else opt.transport = Options::Transport::Auto;
+        }
         else if (a == "--pen-test") opt.penTest = true;
         else if (a == "--pen-monitor") opt.penMonitor = std::atoi(next());
         else {
@@ -657,30 +669,102 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (opt.adb) runAdbSetup(true);
-    LOG("waiting for the tablet on port %u ...", proto::kPort);
-
-    int64_t lastAdb = nowUs();
-    for (;;) {
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(ls, &fds);
-        timeval tv{1, 0};
-        if (select(0, &fds, nullptr, nullptr, &tv) <= 0) {
-            // Re-apply the port reverse now and then: it is lost whenever the USB cable is replugged.
-            if (opt.adb && nowUs() - lastAdb > 3000000) {
-                runAdbSetup(false);
-                lastAdb = nowUs();
-            }
-            continue;
-        }
-        SOCKET s = accept(ls, nullptr, nullptr);
-        if (s == INVALID_SOCKET) continue;
+    auto tune = [](SOCKET s) {
         int nd = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nd, sizeof(nd));
         int sb = 4 << 20;
         setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char*)&sb, sizeof(sb));
-        runSession(s, opt);
-        lastAdb = nowUs();
+    };
+
+    // With several devices attached, adb needs to be told which one (ANDROID_SERIAL is read by every adb call).
+    if (opt.adb && !std::getenv("ANDROID_SERIAL")) {
+        std::vector<std::string> serials;
+        if (FILE* p = _popen("adb devices 2>nul", "r")) {
+            char line[256];
+            while (fgets(line, sizeof(line), p)) {
+                char serial[128], state[64];
+                if (std::sscanf(line, "%127s %63s", serial, state) == 2 && std::strcmp(state, "device") == 0)
+                    serials.push_back(serial);
+            }
+            _pclose(p);
+        }
+        if (serials.size() > 1) {
+            LOG("%zu devices attached; using %s (pick another with --serial)", serials.size(), serials[0].c_str());
+            _putenv_s("ANDROID_SERIAL", serials[0].c_str());
+        }
+    }
+
+    // Direct USB networking needs adb (for setup) and root on the tablet; without them use the adb tunnel.
+    bool tryUsb = opt.adb && opt.transport != Options::Transport::Adb;
+    bool appLaunched = false;
+    bool reverseActive = false;
+    int64_t lastAdb = 0;
+    for (;;) {
+        if (tryUsb) {
+            UsbLink link = setupUsbLink();
+            if (link.result == UsbLink::Ok) {
+                if (reverseActive) {  // keep the app from also connecting through the tunnel
+                    system("adb reverse --remove-all >nul 2>&1");
+                    reverseActive = false;
+                }
+                if (!appLaunched) {
+                    system("adb shell am start -n com.tabletdisplay/.MainActivity >nul 2>&1");
+                    appLaunched = true;
+                }
+                LOG("waiting for the tablet app on [%s%%%u]:%u (USB network) ...", link.tabletAddr.c_str(),
+                    link.ifIndex, kDirectPort);
+                SOCKET s = INVALID_SOCKET;
+                for (int i = 0; i < 10 && s == INVALID_SOCKET; i++) {
+                    s = connectUsbLink(link, 1000);
+                    if (s == INVALID_SOCKET) Sleep(1000);
+                }
+                if (s != INVALID_SOCKET) {
+                    LOG("connected over the USB network");
+                    tune(s);
+                    runSession(s, opt);
+                    continue;
+                }
+                LOG("tablet app not reachable over the USB network");
+            } else if (link.result == UsbLink::NoRoot) {
+                if (opt.transport == Options::Transport::Usb) {
+                    LOG("--transport usb needs root on the tablet");
+                    return 1;
+                }
+                LOG("tablet is not rooted: using the adb tunnel");
+                tryUsb = false;
+            } else if (link.result == UsbLink::Failed) {
+                LOG("USB network setup failed%s",
+                    opt.transport == Options::Transport::Usb ? "; retrying" : ": using the adb tunnel for now");
+            }
+            if (opt.transport == Options::Transport::Usb) {
+                Sleep(2000);
+                continue;
+            }
+        }
+
+        // adb tunnel: the app connects to 127.0.0.1:47800 on the tablet and adb forwards it to us.
+        // Re-applied now and then: the reverse is lost whenever the USB cable is replugged.
+        if (opt.adb && (!reverseActive || nowUs() - lastAdb > 3000000)) {
+            if (!reverseActive) LOG("waiting for the tablet on port %u (adb tunnel) ...", proto::kPort);
+            runAdbSetup(!appLaunched);
+            appLaunched = reverseActive = true;
+            lastAdb = nowUs();
+        }
+        // Wait a few seconds for the app; in auto mode then give the USB network another chance.
+        int64_t until = nowUs() + (tryUsb ? 5000000 : 3000000);
+        while (nowUs() < until) {
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(ls, &fds);
+            timeval tv{0, 250000};
+            if (select(0, &fds, nullptr, nullptr, &tv) <= 0) continue;
+            SOCKET s = accept(ls, nullptr, nullptr);
+            if (s == INVALID_SOCKET) continue;
+            LOG("connected over the adb tunnel");
+            tune(s);
+            runSession(s, opt);
+            lastAdb = 0;
+            break;
+        }
     }
 }

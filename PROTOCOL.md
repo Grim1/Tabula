@@ -1,8 +1,13 @@
 # Wire protocol (v1)
 
-One TCP connection. The Windows host listens on `127.0.0.1:47800`; `adb reverse tcp:47800 tcp:47800`
-makes that port reachable from the tablet as its own `127.0.0.1:47800`, so all traffic goes over the
-USB cable. `TCP_NODELAY` is on at both ends.
+One TCP connection over the USB cable, set up one of two ways (same messages either way):
+
+* **USB network** (rooted tablet): the tablet app listens on port 47801. The host connects to the tablet's
+  IPv6 link-local address on the RNDIS USB interface (`[fe80::…%ifindex]:47801`).
+* **adb tunnel**: the Windows host listens on `127.0.0.1:47800`. `adb reverse tcp:47800 tcp:47800` makes that
+  port reachable from the tablet as its own `127.0.0.1:47800`, and the app connects to it.
+
+If a direct connection arrives during an adb session, it replaces that session. `TCP_NODELAY` is on at both ends.
 
 Every message: `u8 type`, `u32 length` (little-endian), then `length` bytes of payload.
 All integers and floats are little-endian.

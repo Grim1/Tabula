@@ -132,9 +132,41 @@ you rebuild the driver.
 * Pen hover does not move `GetCursorPos` over apps that handle `WM_POINTER` themselves, such as Chromium or
   Discord, so the cursor position can't be used to check pen injection. Use `--pen-monitor`.
 
+## Performance
+
+The host prints its stats every 2 s, together with the tablet's (sent back as `C_STATS`). The tablet syncs its
+clock to the host's over ping/pong, so every latency below is measured from **the moment Windows presented the
+frame** on the virtual monitor.
+
+Run a repeatable worst case (dense text scrolling at the refresh rate, in a window covering only the tablet
+screen):
+
+```powershell
+$env:TD_MOTION_TEST = "20"; hostuild	abletdisplay.exe
+```
+
+Measured on 2026-11-30 (2800×1752 @ 120 Hz, RTX 5070 Ti → Tab S8+, adb transport):
+
+| Stage | H.264 40 Mbit/s | HEVC |
+|---|---|---|
+| Host: wait for 120 Hz slot + encode → sent | 8.3 ms (encode 5.4) | 8.1 ms (encode 4.9) |
+| adb USB tunnel | ~12 ms, p95 ~20 | ~11–15 ms |
+| Tablet decode | ~9 ms | ~8 ms |
+| **Present → decoded** | **~30 ms avg, p95 ~43** | **~27 ms, p95 ~44** |
+
+On top of that comes up to one tablet refresh (8 ms) until it's on screen. The decoder's frame-rendered
+callback on this device only echoes timestamps, so that last step isn't measured.
+
+Things found:
+* Windows composes an indirect display as fast as the driver takes frames (200+ fps). The host caps encoding
+  at the tablet's refresh rate and always takes the newest frame. Without the cap it sent ~176 fps / 56 Mbit/s.
+* NVENC's speed preset (`TD_SPEED=0`) changed nothing measurable.
+* **adb is the largest and most erratic stage**: ping RTT goes from 3 ms idle to 20–35 ms while video is
+  flowing. The tablet supports USB NCM/RNDIS networking (`ncm.0` gadget function), which would allow plain TCP
+  over USB without adb.
+
 ## Optimization ideas (later)
 
-* Measure glass-to-glass latency (timestamps are already in the protocol: `ptsUs`, pen `eventTimeNs`, ping/pong).
 * Replace Media Foundation with the NVENC SDK directly (finer control: intra refresh, no IDR spikes,
   slice output, lower queueing).
 * Encode only dirty rectangles / lower the bitrate when idle. Raise the bitrate for 2800×1752 @ 120.

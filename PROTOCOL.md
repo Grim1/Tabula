@@ -12,10 +12,10 @@ All integers and floats are little-endian.
 | type | name         | payload |
 |------|--------------|---------|
 | 0x01 | CONFIG       | `u32 width, u32 height, u32 codec` (0 = H.264, 1 = HEVC). Sent before the first video frame; tablet (re)creates its decoder. |
-| 0x02 | VIDEO        | `u8 flags` (1 = keyframe, 2 = codec config), `i64 ptsUs`, then one Annex-B access unit. |
+| 0x02 | VIDEO        | `u8 flags` (1 = keyframe, 2 = codec config), `i64 ptsUs` (host clock in µs when Windows presented the frame), then one Annex-B access unit. |
 | 0x03 | CURSOR_POS   | `i32 x, i32 y, u8 visible` — position of the cursor hotspot in video pixels. |
 | 0x04 | CURSOR_SHAPE | `i32 w, i32 h, i32 hotX, i32 hotY`, then `w*h` pixels as 32-bit ARGB (`0xAARRGGBB`, unpremultiplied). |
-| 0x05 | PONG         | `u64` echoed from PING. |
+| 0x05 | PONG         | `u64` echoed from PING, then `i64` host time in µs (same clock as video `ptsUs`). |
 
 ## Tablet → host
 
@@ -26,6 +26,7 @@ All integers and floats are little-endian.
 | 0x12 | TOUCH    | `u8 count`, then `count` × (`u32 id, u8 state, f32 x, f32 y`) — the full list of active finger contacts. |
 | 0x13 | KEYFRAME | empty — asks the encoder for an IDR frame (sent after a decoder hiccup). |
 | 0x14 | PING     | `u64 t` (tablet `System.nanoTime()`). |
+| 0x15 | STATS    | UTF-8 text line with the tablet's fps/latency stats; the host logs it. |
 
 * `x`, `y` are normalised 0..1 over the video area.
 * pen `action`: 0 hover, 1 down, 2 move (in contact), 3 up, 4 left proximity.

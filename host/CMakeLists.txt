@@ -14,5 +14,5 @@ add_executable(tabletdisplay
 )
 target_compile_definitions(tabletdisplay PRIVATE UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS)
 target_compile_options(tabletdisplay PRIVATE /W3 /permissive- /utf-8)
-target_link_libraries(tabletdisplay PRIVATE
+target_link_libraries(tabletdisplay PRIVATE dwmapi gdi32
     d3d11 dxgi setupapi mfplat mf mfuuid ws2_32 user32 ole32 oleaut32 winmm)

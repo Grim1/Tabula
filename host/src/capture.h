@@ -28,6 +28,10 @@ public:
     bool reinit();
 
     ID3D11Texture2D* frame() const { return frame_.Get(); }
+    // When Windows presented the last captured image (same clock as nowUs()).
+    int64_t lastPresentUs() const { return presentUs_; }
+    // Frames Windows composed for this monitor since the last call (including ones we never saw).
+    uint32_t takeDesktopFrames() { uint32_t n = desktopFrames_; desktopFrames_ = 0; return n; }
     int width() const { return w_; }
     int height() const { return h_; }
 
@@ -41,6 +45,8 @@ private:
     ComPtr<ID3D11Texture2D> frame_;
     std::vector<uint8_t> shapeBuf_;
     int w_ = 0, h_ = 0;
+    int64_t presentUs_ = 0;
+    uint32_t desktopFrames_ = 0;
     bool lastVisible_ = false;
     int lastX_ = -1, lastY_ = -1;
 };

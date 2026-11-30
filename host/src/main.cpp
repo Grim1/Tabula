@@ -8,8 +8,11 @@
 #include <d3d11_4.h>
 #include <mfapi.h>
 #include <timeapi.h>
+#include <dwmapi.h>
 
+#include <algorithm>
 #include <atomic>
+#include <deque>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -153,6 +156,70 @@ private:
     bool dead_ = false;
 };
 
+// ---- TD_MOTION_TEST=<seconds>: a window covering only the streamed monitor that scrolls dense text at the
+// display refresh rate (worst realistic case for the encoder). Used to measure latency under motion.
+LRESULT CALLBACK motionProc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
+
+void runMotionTest(RECT r, int seconds, std::atomic<bool>& running) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = motionProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"TDMotionTest";
+    RegisterClassW(&wc);
+    int w = r.right - r.left, h = r.bottom - r.top;
+    HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"motion test", WS_POPUP | WS_VISIBLE,
+                                r.left, r.top, w, h, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!hwnd) return;
+    HDC dc = GetDC(hwnd);
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
+    SelectObject(mem, bmp);
+    HFONT font = CreateFontW(-28, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    SelectObject(mem, font);
+    SetBkMode(mem, TRANSPARENT);
+    const wchar_t* words[] = {L"latency ", L"tablet ", L"display ", L"encoder ", L"frame ", L"pressure ", L"window ",
+                              L"scroll ", L"pixel ", L"stream ", L"Quick brown fox 0123456789 ", L"jumps over "};
+    const int lineH = 36;
+    // Pre-render a page of text twice as tall as the screen, then scroll through it by blitting (cheap per frame).
+    int pageH = (h * 2 / lineH) * lineH;
+    HDC page = CreateCompatibleDC(dc);
+    HBITMAP pageBmp = CreateCompatibleBitmap(dc, w, pageH);
+    SelectObject(page, pageBmp);
+    SelectObject(page, font);
+    SetBkMode(page, TRANSPARENT);
+    RECT pr{0, 0, w, pageH};
+    FillRect(page, &pr, (HBRUSH)GetStockObject(WHITE_BRUSH));
+    for (int y = 0, line = 0; y < pageH; y += lineH, line++) {
+        wchar_t buf[512];
+        int n = 0;
+        for (int k = 0; k < 24 && n < 480; k++) n += swprintf(buf + n, 512 - n, L"%s", words[(line * 7 + k * 3) % 12]);
+        SetTextColor(page, (line % 5 == 0) ? RGB(200, 30, 30) : RGB(20, 20, 20));
+        TextOutW(page, 20, y, buf, n);
+    }
+    int64_t start = nowUs(), end = start + seconds * 1000000LL;
+    int frame = 0;
+    for (; running && nowUs() < end; frame++) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        int off = (frame * 6) % (pageH - h);
+        BitBlt(mem, 0, 0, w, h, page, 0, off, SRCCOPY);
+        // A moving block for checking smoothness by eye.
+        RECT blk{(frame * 12) % w, h - 140, (frame * 12) % w + 120, h - 20};
+        FillRect(mem, &blk, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+        DwmFlush();  // pace to the compositor (the monitor's refresh rate)
+    }
+    LOG("motion test: drew %d frames in %.1f s (%.1f fps)", frame, (nowUs() - start) / 1e6,
+        frame / ((nowUs() - start) / 1e6));
+    DeleteObject(font);
+    DeleteDC(page);
+    DeleteObject(pageBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(hwnd, dc);
+    DestroyWindow(hwnd);
+}
+
 void runSession(SOCKET sock, const Options& opt) {
     Connection conn(sock);
 
@@ -279,8 +346,17 @@ void runSession(SOCKET sock, const Options& opt) {
                 case proto::C_KEYFRAME:
                     keyRequest = true;
                     break;
-                case proto::C_PING:
-                    conn.send(proto::H_PONG, p.data(), (uint32_t)p.size());
+                case proto::C_PING: {
+                    // Echo the tablet's timestamp and add ours, so the tablet can map its clock to the host's.
+                    std::vector<uint8_t> r(p.begin(), p.begin() + std::min<size_t>(p.size(), 8));
+                    r.resize(8);
+                    int64_t hostUs = nowUs();
+                    r.insert(r.end(), (uint8_t*)&hostUs, (uint8_t*)&hostUs + 8);
+                    conn.send(proto::H_PONG, r.data(), (uint32_t)r.size());
+                    break;
+                }
+                case proto::C_STATS:
+                    LOG("  tablet: %.*s", (int)p.size(), (const char*)p.data());
                     break;
                 default:
                     break;
@@ -290,10 +366,32 @@ void runSession(SOCKET sock, const Options& opt) {
         running = false;
     });
 
+    std::thread motion;
+    if (const char* mt = std::getenv("TD_MOTION_TEST")) {
+        RECT r = mr;
+        int secs = std::max(1, atoi(mt));
+        motion = std::thread([r, secs, &running] { runMotionTest(r, secs, running); });
+    }
+
     // ---- capture / encode loop
     uint64_t bytesOut = 0, framesOut = 0;
     int64_t statT = nowUs();
+    // Timing: pts is the host clock (nowUs) at which Windows presented the frame. The encoder keeps frame
+    // order (no B-frames), so a FIFO of submit times gives each output's encode time.
+    std::deque<int64_t> submitted;
+    struct Acc {
+        double sum = 0, max = 0;
+        int n = 0;
+        void add(double v) { sum += v; n++; if (v > max) max = v; }
+        double avg() const { return n ? sum / n : 0; }
+    } encMs, capMs;
     auto onOutput = [&](const uint8_t* data, size_t size, bool key, int64_t ptsUs) {
+        int64_t t = nowUs();
+        if (!submitted.empty()) {
+            encMs.add((t - submitted.front()) / 1000.0);
+            submitted.pop_front();
+        }
+        capMs.add((t - ptsUs) / 1000.0);
 #pragma pack(push, 1)
         struct { uint8_t flags; int64_t pts; } vh{(uint8_t)(key ? proto::VF_KEY : 0), ptsUs};
 #pragma pack(pop)
@@ -302,7 +400,12 @@ void runSession(SOCKET sock, const Options& opt) {
         framesOut++;
     };
 
-    const int64_t t0 = nowUs();
+    int64_t lastPts = 0;
+    // Windows composes an indirect display as fast as its driver takes frames (200+ fps), so cap encoding
+    // at the target rate. The capture texture always holds the newest image, so a capped frame is never stale.
+    const int64_t periodUs = 1000000 / std::max(ec.fps, 1);
+    int64_t lastEncodeUs = 0;
+    bool pending = false;
     ID3D11Texture2D* lastSurface = nullptr;
     int64_t lastImageUs = 0;
     int refines = 0;
@@ -314,7 +417,12 @@ void runSession(SOCKET sock, const Options& opt) {
 
         bool image = false;
         CursorUpdate cu;
-        hr = cap.acquire(16, image, cu);
+        UINT waitMs = 16;
+        if (pending) {
+            int64_t due = lastEncodeUs + periodUs - nowUs();
+            waitMs = due > 1000 ? (UINT)(due / 1000) : 0;
+        }
+        hr = cap.acquire(waitMs, image, cu);
         if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
             LOG("desktop duplication lost, re-creating");
             int w = cap.width(), h = cap.height();
@@ -349,25 +457,38 @@ void runSession(SOCKET sock, const Options& opt) {
         }
 
         const int64_t now = nowUs();
-        if (image) {
+        if (image) pending = true;
+        if (pending && now - lastEncodeUs >= periodUs - 500) {
+            pending = false;
+            lastEncodeUs = now;
             ID3D11Texture2D* surf = enc.nextSurface();
             if (!conv.convert(cap.frame(), surf)) break;
-            if (!enc.encode(surf, now - t0, keyRequest.exchange(false))) break;
+            int64_t pts = std::max(cap.lastPresentUs() ? cap.lastPresentUs() : now, lastPts + 1);
+            lastPts = pts;
+            submitted.push_back(nowUs());
+            if (!enc.encode(surf, pts, keyRequest.exchange(false))) break;
             lastSurface = surf;
             lastImageUs = now;
             refines = 0;
-        } else if (lastSurface && (keyRequest || (refines < 3 && now - lastImageUs > 100000LL * (refines + 1)))) {
+        } else if (!pending && lastSurface && (keyRequest || (refines < 3 && now - lastImageUs > 100000LL * (refines + 1)))) {
             // Screen is static: re-encode the last frame a few times so CBR can sharpen it,
             // or answer a keyframe request.
-            if (!enc.encode(lastSurface, now - t0, keyRequest.exchange(false))) break;
+            int64_t pts = std::max(now, lastPts + 1);
+            lastPts = pts;
+            submitted.push_back(nowUs());
+            if (!enc.encode(lastSurface, pts, keyRequest.exchange(false))) break;
             refines++;
         }
 
-        if (now - statT > 5000000) {
+        if (now - statT > 2000000) {
             double s = (now - statT) / 1e6;
-            LOG("  %.1f fps, %.1f Mbit/s, pen %u, touch %u", framesOut / s, bytesOut * 8 / s / 1e6,
+            LOG("  host: desktop %.1f fps, sent %.1f fps, %.1f Mbit/s, encode %.1f ms (max %.1f), present->sent %.1f ms (max %.1f), "
+                "pen %u, touch %u",
+                cap.takeDesktopFrames() / s, framesOut / s, bytesOut * 8 / s / 1e6, encMs.avg(), encMs.max, capMs.avg(), capMs.max,
                 penMsgs.exchange(0), touchMsgs.exchange(0));
             framesOut = bytesOut = 0;
+            encMs = {};
+            capMs = {};
             statT = now;
         }
     }
@@ -375,6 +496,7 @@ void runSession(SOCKET sock, const Options& opt) {
     running = false;
     conn.shutdownSocket();
     reader.join();
+    if (motion.joinable()) motion.join();
     LOG("session ended");
 }
 

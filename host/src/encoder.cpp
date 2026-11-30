@@ -163,6 +163,9 @@ bool HwEncoder::init(ID3D11Device* dev, const EncoderConfig& cfg) {
     setU32(codecApi_.Get(), CODECAPI_AVEncCommonMeanBitRate, (ULONG)cfg.bitrateKbps * 1000, "MeanBitRate");
     setU32(codecApi_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0, "BPictureCount");
     setU32(codecApi_.Get(), CODECAPI_AVEncMPVGOPSize, (ULONG)cfg.fps * 30, "GOPSize");
+    // 0 = fastest encode, 100 = best quality. TD_SPEED overrides for experiments.
+    if (const char* sp = std::getenv("TD_SPEED"))
+        setU32(codecApi_.Get(), CODECAPI_AVEncCommonQualityVsSpeed, (ULONG)atoi(sp), "QualityVsSpeed");
 
     // ---- output type
     ComPtr<IMFMediaType> ot;

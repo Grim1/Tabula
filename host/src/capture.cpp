@@ -54,11 +54,14 @@ HRESULT DesktopCapture::acquire(UINT timeoutMs, bool& imageUpdated, CursorUpdate
     HRESULT hr = dupl_->AcquireNextFrame(timeoutMs, &fi, &res);
     if (FAILED(hr)) return hr;
 
+    desktopFrames_ += fi.AccumulatedFrames;
     if (fi.LastPresentTime.QuadPart != 0 && fi.AccumulatedFrames > 0) {
         ComPtr<ID3D11Texture2D> tex;
         if (SUCCEEDED(res.As(&tex))) {
             ctx_->CopyResource(frame_.Get(), tex.Get());
             imageUpdated = true;
+            static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
+            presentUs_ = (int64_t)(fi.LastPresentTime.QuadPart * 1000000 / f.QuadPart);
         }
     }
 

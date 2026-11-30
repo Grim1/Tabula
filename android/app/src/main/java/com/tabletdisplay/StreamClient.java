@@ -15,6 +15,8 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
+import java.util.Locale;
 import java.util.concurrent.LinkedBlockingQueue;
 
 /**
@@ -29,7 +31,7 @@ final class StreamClient {
     // host -> tablet
     static final int H_CONFIG = 0x01, H_VIDEO = 0x02, H_CURSOR_POS = 0x03, H_CURSOR_SHAPE = 0x04, H_PONG = 0x05;
     // tablet -> host
-    static final int C_HELLO = 0x10, C_PEN = 0x11, C_TOUCH = 0x12, C_KEYFRAME = 0x13, C_PING = 0x14;
+    static final int C_HELLO = 0x10, C_PEN = 0x11, C_TOUCH = 0x12, C_KEYFRAME = 0x13, C_PING = 0x14, C_STATS = 0x15;
 
     interface Listener {
         void onStatus(String text, boolean connected);
@@ -52,6 +54,42 @@ final class StreamClient {
     private Thread outputThread;
     private volatile int framesRendered;
     private volatile long lastRttNs;
+
+    // ---- latency measurement (all relative to when Windows presented the frame on the host)
+    // hostUs ~= tabletNanoTime/1000 + clockOffsetUs, estimated from the lowest-RTT ping of the last few.
+    private volatile long clockOffsetUs;
+    private volatile boolean clockValid;
+    private final long[] pingRtt = new long[8];
+    private final long[] pingOffset = new long[8];
+    private int pingIdx;
+    // The decoder's frame-rendered callback on this device only echoes timestamps, so on-screen time is not
+    // measured: it is "decoded" plus at most one display refresh.
+    private final Stat arriveMs = new Stat(), decodedMs = new Stat();
+    private volatile int inputDrops;
+
+    /** Collects samples; reset when reported. */
+    static final class Stat {
+        private double[] v = new double[512];
+        private int n;
+        synchronized void add(double x) {
+            if (n == v.length) v = Arrays.copyOf(v, n * 2);
+            v[n++] = x;
+        }
+        synchronized String takeSummary() {
+            if (n == 0) return "-";
+            double[] a = Arrays.copyOf(v, n);
+            n = 0;
+            Arrays.sort(a);
+            double sum = 0;
+            for (double x : a) sum += x;
+            return String.format(Locale.US, "%.1f/%.1f/%.1f", sum / a.length, a[(int) (a.length * 0.95)],
+                    a[a.length - 1]);
+        }
+    }
+
+    private double sinceHostPresentMs(long tabletNanos, long ptsUs) {
+        return (tabletNanos / 1000 + clockOffsetUs - ptsUs) / 1000.0;
+    }
 
     StreamClient(Surface surface, int screenW, int screenH, int refreshHz, Listener listener) {
         this.surface = surface;
@@ -163,16 +201,27 @@ final class StreamClient {
     private void pingLoop() {
         long lastFrames = framesRendered;
         long lastT = SystemClock.elapsedRealtime();
+        int tick = 0;
         try {
             while (running && connected) {
-                Thread.sleep(1000);
+                Thread.sleep(250);
                 ByteBuffer p = newMessage(C_PING, 8);
                 p.putLong(System.nanoTime());
                 send(p.array());
+                if (++tick % 8 != 0) continue;  // report every 2 s
                 long now = SystemClock.elapsedRealtime();
                 long f = framesRendered;
-                Log.d(TAG, String.format("stats: %.1f fps, rtt %.2f ms",
-                        (f - lastFrames) * 1000.0 / (now - lastT), lastRttNs / 1e6));
+                String line = String.format(Locale.US,
+                        "%.1f fps shown, rtt %.2f ms, since host present (avg/p95/max ms): arrived %s, decoded %s, "
+                                + "input drops %d%s",
+                        (f - lastFrames) * 1000.0 / (now - lastT), lastRttNs / 1e6, arriveMs.takeSummary(),
+                        decodedMs.takeSummary(), inputDrops,
+                        clockValid ? "" : " (clock not synced)");
+                Log.d(TAG, line);
+                byte[] txt = line.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                ByteBuffer m = newMessage(C_STATS, txt.length);
+                m.put(txt);
+                send(m.array());
                 lastFrames = f;
                 lastT = now;
             }
@@ -201,6 +250,7 @@ final class StreamClient {
                 case H_VIDEO: {
                     int flags = b.get() & 0xff;
                     long ptsUs = b.getLong();
+                    if (clockValid) arriveMs.add(sinceHostPresentMs(System.nanoTime(), ptsUs));
                     feedDecoder(buf, 9, len - 9, flags, ptsUs);
                     break;
                 }
@@ -220,7 +270,20 @@ final class StreamClient {
                     break;
                 }
                 case H_PONG: {
-                    lastRttNs = System.nanoTime() - b.getLong();
+                    long t1 = System.nanoTime();
+                    long t0 = b.getLong();
+                    lastRttNs = t1 - t0;
+                    if (len >= 16) {
+                        long hostUs = b.getLong();
+                        pingRtt[pingIdx] = t1 - t0;
+                        pingOffset[pingIdx] = hostUs - (t0 + t1) / 2000;
+                        pingIdx = (pingIdx + 1) % pingRtt.length;
+                        int best = -1;
+                        for (int i = 0; i < pingRtt.length; i++)
+                            if (pingRtt[i] > 0 && (best < 0 || pingRtt[i] < pingRtt[best])) best = i;
+                        clockOffsetUs = pingOffset[best];
+                        clockValid = true;
+                    }
                     break;
                 }
                 default:
@@ -267,6 +330,7 @@ final class StreamClient {
             int idx = dec.dequeueInputBuffer(100_000);
             if (idx < 0) {
                 Log.w(TAG, "decoder input full, dropping frame");
+                inputDrops++;
                 requestKeyframe();
                 return;
             }
@@ -289,6 +353,7 @@ final class StreamClient {
             try {
                 int idx = dec.dequeueOutputBuffer(info, 50_000);
                 if (idx >= 0) {
+                    if (clockValid) decodedMs.add(sinceHostPresentMs(System.nanoTime(), info.presentationTimeUs));
                     // Render immediately; we never hold frames back for vsync pacing.
                     dec.releaseOutputBuffer(idx, true);
                     framesRendered++;

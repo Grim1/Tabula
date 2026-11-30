@@ -44,9 +44,10 @@ UI: the tablet sends its settings when it connects. Options given on the host's 
 | Quality | Low 20 / Standard 40 / High 60 Mbit/s | reconnects |
 | Resolution | 100% / 75% / 50% of the tablet's (bigger UI on the PC, less work to stream) | reconnects |
 | Pen only | Ignore finger touches; only the pen controls the PC | at once |
-| Palm rejection | Ignore fingers while the pen is near the screen | at once |
 | Ink preview | See below | at once |
-| Show mouse cursor | | at once |
+
+Palm rejection is always on (fingers are ignored while the pen is near the screen); Samsung's firmware does
+most of this already. The mouse cursor is always drawn.
 
 A stream change ends the session, and the PC reconnects within a couple of seconds with the new settings.
 

@@ -176,7 +176,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
 
     private void applyLocalSettings() {
         ink.setEnabled2(settings.inkPreview());
-        cursor.setVisibility(settings.showCursor() ? View.VISIBLE : View.GONE);
         if (settings.penOnly()) liftAllTouches();
         if (getWindow().peekDecorView() != null) hideSystemBars();
     }
@@ -365,8 +364,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
 
     private void onTouch(View v, MotionEvent ev) {
         int am = ev.getActionMasked();
-        boolean palmWindow = settings.palmRejection()
-                && (penInRange || SystemClock.uptimeMillis() - penLeftAt < PALM_REJECT_MS);
+        // Palm rejection (always on; Samsung's firmware already filters most palms while the pen is near).
+        boolean palmWindow = penInRange || SystemClock.uptimeMillis() - penLeftAt < PALM_REJECT_MS;
         if (palmWindow && activeTouches.size() == 0) return;
 
         float w = v.getWidth(), h = v.getHeight();

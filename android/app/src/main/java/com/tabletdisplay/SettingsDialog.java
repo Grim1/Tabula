@@ -61,13 +61,9 @@ final class SettingsDialog {
         header(a, col, "Pen & touch", null, dp);
         toggle(a, col, "Pen only", "Ignore finger touches; only the S Pen controls the PC.", s.penOnly(),
                 v -> { s.putBool("penOnly", v); cb.onLocalSettingsChanged(); }, dp);
-        toggle(a, col, "Palm rejection", "Ignore fingers while the pen is near the screen.", s.palmRejection(),
-                v -> { s.putBool("palmRejection", v); cb.onLocalSettingsChanged(); }, dp);
         toggle(a, col, "Ink preview", "Draw fresh pen strokes locally until the PC's ink arrives. "
                         + "Volume down toggles it.", s.inkPreview(),
                 v -> { s.putBool("inkPreview", v); cb.onLocalSettingsChanged(); }, dp);
-        toggle(a, col, "Show mouse cursor", null, s.showCursor(),
-                v -> { s.putBool("showCursor", v); cb.onLocalSettingsChanged(); }, dp);
 
         header(a, col, "Shortcuts", null, dp);
         note(a, col, "Hold volume up: open these settings\nVolume down: ink preview on/off", dp);

@@ -28,8 +28,6 @@ final class Settings {
     // ---- local
     boolean inkPreview() { return p.getBoolean("inkPreview", false); }
     boolean penOnly() { return p.getBoolean("penOnly", false); }
-    boolean palmRejection() { return p.getBoolean("palmRejection", true); }
-    boolean showCursor() { return p.getBoolean("showCursor", true); }
 
     void putInt(String key, int v) { p.edit().putInt(key, v).apply(); }
     void putBool(String key, boolean v) { p.edit().putBoolean(key, v).apply(); }

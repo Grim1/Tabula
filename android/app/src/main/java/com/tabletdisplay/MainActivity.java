@@ -38,6 +38,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
 
     private SurfaceView surfaceView;
     private CursorOverlay cursor;
+    private InkPreview ink;
+    private static final String PREFS = "tabletdisplay", PREF_INK = "inkPreview";
     private TextView status;
     private StreamClient client;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -81,6 +83,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
         cursor = new CursorOverlay(this);
         root.addView(cursor, new FrameLayout.LayoutParams(-1, -1));
 
+        ink = new InkPreview(this);
+        ink.setEnabled2(getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_INK, true));
+        root.addView(ink, new FrameLayout.LayoutParams(-1, -1));
+
         status = new TextView(this);
         status.setTextColor(0xFFB0B0B0);
         status.setTextSize(20);
@@ -110,6 +116,28 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
             return true;
         }
         return super.dispatchGenericMotionEvent(ev);
+    }
+
+    // Volume down toggles the local ink preview (the PC never sees this key).
+    @Override
+    public boolean onKeyDown(int keyCode, android.view.KeyEvent event) {
+        if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.getRepeatCount() == 0) {
+                boolean on = !ink.isOn();
+                ink.setEnabled2(on);
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_INK, on).apply();
+                android.widget.Toast.makeText(this, on ? "Ink preview on" : "Ink preview off",
+                        android.widget.Toast.LENGTH_SHORT).show();
+            }
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    @Override
+    public boolean onKeyUp(int keyCode, android.view.KeyEvent event) {
+        if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) return true;
+        return super.onKeyUp(keyCode, event);
     }
 
     @Override
@@ -224,6 +252,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
         int buttons = 0;
         if ((ev.getButtonState() & MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) buttons |= PB_BARREL;
         if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER) buttons |= PB_ERASER;
+
+        // Local ink preview: contact samples (incl. the batched history) drawn under the nib right away.
+        boolean eraser = (buttons & PB_ERASER) != 0 || (buttons & PB_BARREL) != 0;
+        if ((action == PEN_DOWN || action == PEN_MOVE) && !eraser) {
+            for (int i = 0; i < ev.getHistorySize(); i++)
+                ink.add(ev.getHistoricalX(0, i), ev.getHistoricalY(0, i), ev.getHistoricalPressure(0, i),
+                        ev.getHistoricalEventTimeNanos(i));
+            ink.add(ev.getX(0), ev.getY(0), ev.getPressure(0), ev.getEventTimeNanos());
+            ink.frameUpdated();
+        } else if (action == PEN_UP) {
+            ink.endStroke();
+        }
 
         float w = v.getWidth(), h = v.getHeight();
         int hist = (action == PEN_HOVER || action == PEN_MOVE) ? ev.getHistorySize() : 0;

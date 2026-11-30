@@ -29,7 +29,17 @@ The wire protocol is documented in [PROTOCOL.md](PROTOCOL.md).
 | Touch → Windows multitouch, palm rejection while pen is near | ⚠️ implemented, not tested yet |
 | Mouse cursor drawn on tablet | ✅ implemented (sent as shape + position) |
 | **Virtual monitor driver** (true extended screen, 2800×1752 @ 120 Hz) | ✅ installed and working; the host plugs it in per session |
+| Local ink preview (volume down toggles) | ✅ verified with simulated strokes |
 | Real S Pen by hand on the extended screen | ✅ works (tilt direction and side button not checked in detail yet) |
+
+## Ink preview (tablet side)
+
+The tablet draws the last ~60 ms of each pen stroke itself, as a thin grey line straight under the nib, and
+fades it out as the real ink arrives in the video. Ink then appears immediately instead of after the PC's
+round trip (~30–50 ms with a real drawing app). It can't know your app's brush, so it's a generic line. It
+isn't drawn while the side button is held or with the eraser end.
+
+**Volume down** on the tablet toggles it (the PC never sees that key). The setting is remembered.
 
 ## Build
 

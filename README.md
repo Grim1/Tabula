@@ -67,7 +67,7 @@ the tablet toggles it (the PC never sees that key). The setting is remembered.
 
 ## Install (any Windows 10 2004+ / 11 PC)
 
-Run `Tabula-Setup-0.2.exe` (built with `installeruild.ps1`, see below). It asks for admin once, installs to
+Run `Tabula-Setup-0.2.exe` (built with `installer\build.ps1`, see below). It asks for admin once, installs to
 `C:\Program Files\Tabula` (Tabula, adb, the Android app and the virtual monitor driver), trusts the driver's
 certificate and adds Start menu entries and optionally Start with Windows. Uninstall it under **Apps & features**:
 that removes the driver, the certificate trust and the autostart entry. Your settings in `%APPDATA%\Tabula` are
@@ -100,7 +100,7 @@ same key. Without them the release build falls back to the debug key.
 host\build.bat
 ```
 
-**Installer**: `pwsh -File installeruild.ps1` builds the host, the driver and the Android app and packages
+**Installer**: `pwsh -File installer\build.ps1` builds the host, the driver and the Android app and packages
 `installer\Output\Tabula-Setup-<version>.exe` with Inno Setup 7 (installed per user, no admin).
 
 **Icons** (app icon, tray/exe icon and `docs/icon.png`) are generated from one design:
@@ -226,7 +226,7 @@ Run a repeatable worst case (dense text scrolling at the refresh rate, in a wind
 screen):
 
 ```powershell
-$env:TD_MOTION_TEST = "20"; hostuild	abletdisplay.exe
+$env:TD_MOTION_TEST = "20"; host\build\tabula.exe --no-tray
 ```
 
 Measured on 2026-11-30 (2800×1752 @ 120 Hz, RTX 5070 Ti → Tab S8+, adb transport):

@@ -1,4 +1,5 @@
 #include "encoder.h"
+#include "nvenc_encoder.h"
 
 #include <mferror.h>
 // codecapi.h GUIDs are only declared by default; define them in this translation unit.
@@ -126,8 +127,12 @@ bool HwEncoder::init(ID3D11Device* dev, const EncoderConfig& cfg) {
     for (UINT32 i = 0; i < n && !mft_; i++) {
         WCHAR name[256] = L"?";
         acts[i]->GetString(MFT_FRIENDLY_NAME_Attribute, name, 256, nullptr);
-        if (SUCCEEDED(acts[i]->ActivateObject(IID_PPV_ARGS(&mft_))))
-            LOG("encoder: %ls", name);
+        if (SUCCEEDED(acts[i]->ActivateObject(IID_PPV_ARGS(&mft_)))) {
+            LOG("encoder: %ls (Media Foundation)", name);
+            char n8[256];
+            WideCharToMultiByte(CP_UTF8, 0, name, -1, n8, sizeof(n8), nullptr, nullptr);
+            name_ = std::string(n8) + " (Media Foundation)";
+        }
     }
     for (UINT32 i = 0; i < n; i++) acts[i]->Release();
     CoTaskMemFree(acts);
@@ -163,6 +168,15 @@ bool HwEncoder::init(ID3D11Device* dev, const EncoderConfig& cfg) {
     setU32(codecApi_.Get(), CODECAPI_AVEncCommonMeanBitRate, (ULONG)cfg.bitrateKbps * 1000, "MeanBitRate");
     setU32(codecApi_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0, "BPictureCount");
     setU32(codecApi_.Get(), CODECAPI_AVEncMPVGOPSize, (ULONG)cfg.fps * 30, "GOPSize");
+    // Rate-control buffer (VBV) in frames: caps how far one frame may overshoot the average size. Without a
+    // cap, a full-screen change becomes one 500+ KB frame that takes ~40 ms to cross USB; with it the change is
+    // spread over a few frames (briefly softer, then refined). TD_VBV overrides for experiments; 0 = encoder default.
+    {
+        int vbvFrames = cfg.vbvFrames;
+        if (vbvFrames > 0)
+            setU32(codecApi_.Get(), CODECAPI_AVEncCommonBufferSize,
+                   (ULONG)((uint64_t)cfg.bitrateKbps * 1000 * vbvFrames / std::max(cfg.fps, 1)), "BufferSize");
+    }
     // 0 = fastest encode, 100 = best quality. TD_SPEED overrides for experiments.
     if (const char* sp = std::getenv("TD_SPEED"))
         setU32(codecApi_.Get(), CODECAPI_AVEncCommonQualityVsSpeed, (ULONG)atoi(sp), "QualityVsSpeed");
@@ -324,4 +338,18 @@ bool HwEncoder::encode(ID3D11Texture2D* nv12, int64_t ptsUs, bool forceKeyframe)
     HR_CHECK(mft_->ProcessInput(inStream_, s.Get(), 0));
     needInput_--;
     return true;
+}
+
+// ====================================================================== backend selection
+
+std::unique_ptr<VideoEncoder> createEncoder(ID3D11Device* dev, const EncoderConfig& cfg, EncoderBackend backend) {
+    if (backend != EncoderBackend::MediaFoundation) {
+        auto nv = std::make_unique<NvEncoder>();
+        if (nv->init(dev, cfg)) return nv;
+        if (backend == EncoderBackend::NvEnc) return nullptr;
+        LOG("NVENC not available; using the Media Foundation encoder");
+    }
+    auto mf = std::make_unique<HwEncoder>();
+    if (mf->init(dev, cfg)) return mf;
+    return nullptr;
 }

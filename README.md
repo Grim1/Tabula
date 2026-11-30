@@ -81,6 +81,7 @@ Samsung's Windows driver then fails with Code 10, taking adb down too until a re
 (`04E8:6864`, the one USB tethering uses) works with their driver, including adb.
 
 Options: `--display N`, `--size WxH` (encode resolution), `--hevc`, `--bitrate KBPS` (default 40000),
+`--encoder auto|nvenc|mf`, `--vbv N`,
 `--fps N`, `--transport auto|usb|adb`, `--serial S` (which adb device, when several are attached), `--no-adb`.
 Diagnostics: `--pen-test` and `--pen-monitor SECONDS` open a window covering all monitors and log the pen
 events Windows delivers. Injected input can only land in that window. Set `TD_DEBUG=1` to log every
@@ -173,6 +174,14 @@ Average of 20 s of motion per run, in ms since Windows presented the frame:
 | adb tunnel, HEVC | 8.1 | 19.1 | 28.2 | 41.8 |
 | **USB network, HEVC** | 7.9 | **12.2** | **21.6** | **35.9** |
 
+After that, the tablet decodes asynchronously and the host uses NVENC directly (USB network):
+
+| Encoder | encode | sent | arrived | decoded (avg) | decoded (p95) | worst per 2 s |
+|---|---|---|---|---|---|---|
+| Media Foundation, H.264 | 5.4 | 8.3 | 12.5 | 22.6 | 40.5 | 77 |
+| **NVENC direct, H.264** | 3.5 | 6.6 | 9.5 | **18.1** | **22.1** | **26** |
+| **NVENC direct, HEVC** | 3.0 | 5.9 | 8.7 | **16.5** | **20.9** | **24** |
+
 "sent" is waiting for the next 120 Hz slot plus encoding (about 5 ms). Decoding takes about 9 ms. The USB network
 cuts the transfer from about 12 ms to about 4 ms. The adb tunnel also couldn't sustain 120 fps with H.264.
 
@@ -185,8 +194,12 @@ Things found:
 * NVENC's speed preset (`TD_SPEED=0`) changed nothing measurable.
 * adb was the largest and most erratic stage (ping RTT 3 ms idle, 20–35 ms while video flows). This led to
   the USB network transport.
-* What's left: decoding (~9 ms), the 120 Hz slot wait (avg ~3 ms), and occasional spikes (max 70–90 ms) where
-  decoding falls behind. The read thread then waits on the decoder's input queue.
+* The stutter spikes (70–90 ms) came from single huge frames (400–700 KB instead of ~40 KB) on full-screen
+  changes, which take ~40 ms over USB. NVIDIA's Media Foundation encoder ignores the rate-control buffer
+  size, so the host now uses NVENC directly (`--encoder auto|nvenc|mf`), with a VBV cap of 3 frames
+  (`--vbv N`). Media Foundation stays as the fallback for AMD/Intel GPUs and is told the same cap.
+* The tablet decodes asynchronously (MediaCodec callbacks), so network reads never wait for the decoder.
+  Frames that arrive more than 30 ms late are logged with their size (`adb logcat -s TabletDisplay`).
 
 ## Optimization ideas (later)
 

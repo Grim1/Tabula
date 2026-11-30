@@ -12,6 +12,7 @@ add_executable(tabletdisplay
     src/inject.cpp
     src/virtual_monitor.cpp
     src/usb_link.cpp
+    src/nvenc_encoder.cpp
 )
 target_compile_definitions(tabletdisplay PRIVATE UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS)
 target_compile_options(tabletdisplay PRIVATE /W3 /permissive- /utf-8)

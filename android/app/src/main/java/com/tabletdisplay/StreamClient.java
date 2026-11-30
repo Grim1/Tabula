@@ -2,6 +2,9 @@ package com.tabletdisplay;
 
 import android.media.MediaCodec;
 import android.media.MediaFormat;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
@@ -17,6 +20,7 @@ import java.net.Socket;
 import java.util.concurrent.TimeUnit;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -56,8 +60,7 @@ final class StreamClient {
     private volatile Socket socket;
     private final LinkedBlockingQueue<byte[]> outQueue = new LinkedBlockingQueue<>();
 
-    private MediaCodec decoder;
-    private Thread outputThread;
+    private volatile MediaCodec decoder;
     private volatile int framesRendered;
     private volatile long lastRttNs;
 
@@ -72,6 +75,7 @@ final class StreamClient {
     // measured: it is "decoded" plus at most one display refresh.
     private final Stat arriveMs = new Stat(), decodedMs = new Stat();
     private volatile int inputDrops;
+    private long lastArrivalNs, lastPtsUs;
 
     /** Collects samples; reset when reported. */
     static final class Stat {
@@ -301,7 +305,17 @@ final class StreamClient {
                 case H_VIDEO: {
                     int flags = b.get() & 0xff;
                     long ptsUs = b.getLong();
-                    if (clockValid) arriveMs.add(sinceHostPresentMs(System.nanoTime(), ptsUs));
+                    long nowNs = System.nanoTime();
+                    if (clockValid) {
+                        double ms = sinceHostPresentMs(nowNs, ptsUs);
+                        arriveMs.add(ms);
+                        if (ms > 30)  // diagnostic: what do late frames look like?
+                            Log.i(TAG, String.format(Locale.US, "late frame: %.1f ms, %d bytes, flags %d, %.1f ms since prev "
+                                    + "arrival, pts step %.1f ms", ms, len - 9, flags, (nowNs - lastArrivalNs) / 1e6,
+                                    (ptsUs - lastPtsUs) / 1000.0));
+                    }
+                    lastArrivalNs = nowNs;
+                    lastPtsUs = ptsUs;
                     feedDecoder(buf, 9, len - 9, flags, ptsUs);
                     break;
                 }
@@ -351,6 +365,21 @@ final class StreamClient {
 
     // ------------------------------------------------------------------ decoder
 
+    // Asynchronous decoding: the network thread never waits for the decoder. A frame goes straight into a free
+    // input buffer, or waits in `pending` until the decoder hands one back (callbacks on decodeThread).
+    private static final int MAX_PENDING = 4;
+    private final Object decLock = new Object();
+    private final ArrayDeque<Integer> freeInputs = new ArrayDeque<>();
+    private final ArrayDeque<Frame> pending = new ArrayDeque<>();
+    private boolean waitForKey;  // after an overflow, skip frames until the next keyframe
+    private HandlerThread decodeThread;
+    private Handler decodeHandler;
+
+    private static final class Frame {
+        final byte[] data; final int flags; final long ptsUs;
+        Frame(byte[] d, int f, long p) { data = d; flags = f; ptsUs = p; }
+    }
+
     private void configureDecoder(int w, int h, int codec) throws IOException {
         releaseDecoder();
         String mime = codec == 1 ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
@@ -363,28 +392,81 @@ final class StreamClient {
         fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1);
         fmt.setInteger("vendor.qti-ext-dec-picture-order.enable", 1);
 
+        if (decodeThread == null) {
+            decodeThread = new HandlerThread("td-decode", Process.THREAD_PRIORITY_URGENT_DISPLAY);
+            decodeThread.start();
+            decodeHandler = new Handler(decodeThread.getLooper());
+        }
         MediaCodec dec = MediaCodec.createDecoderByType(mime);
+        dec.setCallback(new MediaCodec.Callback() {
+            @Override public void onInputBufferAvailable(MediaCodec c, int idx) {
+                synchronized (decLock) {
+                    if (c != decoder) return;
+                    Frame f = pending.poll();
+                    if (f != null) queueFrame(c, idx, f.data, 0, f.data.length, f.flags, f.ptsUs);
+                    else freeInputs.add(idx);
+                }
+            }
+            @Override public void onOutputBufferAvailable(MediaCodec c, int idx, MediaCodec.BufferInfo info) {
+                if (c != decoder) return;
+                if (clockValid) decodedMs.add(sinceHostPresentMs(System.nanoTime(), info.presentationTimeUs));
+                try {
+                    c.releaseOutputBuffer(idx, true);  // render now; no pacing on our side
+                    framesRendered++;
+                } catch (IllegalStateException ignored) { }
+            }
+            @Override public void onError(MediaCodec c, MediaCodec.CodecException e) {
+                Log.w(TAG, "decoder error: " + e);
+                requestKeyframe();
+            }
+            @Override public void onOutputFormatChanged(MediaCodec c, MediaFormat f) {
+                Log.i(TAG, "output format " + f);
+            }
+        }, decodeHandler);
         dec.configure(fmt, surface, null, 0);
+        synchronized (decLock) {
+            freeInputs.clear();
+            pending.clear();
+            waitForKey = false;
+            decoder = dec;
+        }
         dec.start();
-        Log.i(TAG, "decoder " + dec.getName() + " " + w + "x" + h + " " + mime);
-        decoder = dec;
-
-        outputThread = new Thread(() -> outputLoop(dec), "td-decode-out");
-        outputThread.setPriority(Thread.MAX_PRIORITY);
-        outputThread.start();
+        Log.i(TAG, "decoder " + dec.getName() + " " + w + "x" + h + " " + mime + " (async)");
     }
 
+    /** Called on the network thread; never blocks. */
     private void feedDecoder(byte[] data, int off, int len, int flags, long ptsUs) {
-        MediaCodec dec = decoder;
-        if (dec == null) return;
-        try {
-            int idx = dec.dequeueInputBuffer(100_000);
-            if (idx < 0) {
-                Log.w(TAG, "decoder input full, dropping frame");
-                inputDrops++;
-                requestKeyframe();
+        synchronized (decLock) {
+            MediaCodec dec = decoder;
+            if (dec == null) return;
+            boolean key = (flags & 3) != 0;
+            if (waitForKey && !key) return;
+            waitForKey = false;
+            Integer idx = pending.isEmpty() ? freeInputs.poll() : null;
+            if (idx != null) {
+                queueFrame(dec, idx, data, off, len, flags, ptsUs);
                 return;
             }
+            if (pending.size() >= MAX_PENDING) {
+                // The decoder fell behind: drop everything queued and restart from a keyframe instead of
+                // letting latency pile up.
+                inputDrops += pending.size() + 1;
+                pending.clear();
+                if (!key) {
+                    waitForKey = true;
+                    requestKeyframe();
+                    return;
+                }
+            }
+            byte[] copy = new byte[len];
+            System.arraycopy(data, off, copy, 0, len);
+            pending.add(new Frame(copy, flags, ptsUs));
+        }
+    }
+
+    // Must hold decLock.
+    private void queueFrame(MediaCodec dec, int idx, byte[] data, int off, int len, int flags, long ptsUs) {
+        try {
             ByteBuffer ib = dec.getInputBuffer(idx);
             ib.clear();
             ib.put(data, off, len);
@@ -398,31 +480,13 @@ final class StreamClient {
         }
     }
 
-    private void outputLoop(MediaCodec dec) {
-        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        while (running && decoder == dec) {
-            try {
-                int idx = dec.dequeueOutputBuffer(info, 50_000);
-                if (idx >= 0) {
-                    if (clockValid) decodedMs.add(sinceHostPresentMs(System.nanoTime(), info.presentationTimeUs));
-                    // Render immediately; we never hold frames back for vsync pacing.
-                    dec.releaseOutputBuffer(idx, true);
-                    framesRendered++;
-                } else if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    Log.i(TAG, "output format " + dec.getOutputFormat());
-                }
-            } catch (IllegalStateException e) {
-                break;
-            }
-        }
-    }
-
     private void releaseDecoder() {
-        MediaCodec dec = decoder;
-        decoder = null;
-        if (outputThread != null) {
-            try { outputThread.join(500); } catch (InterruptedException ignored) { }
-            outputThread = null;
+        MediaCodec dec;
+        synchronized (decLock) {
+            dec = decoder;
+            decoder = null;
+            freeInputs.clear();
+            pending.clear();
         }
         if (dec != null) {
             try { dec.stop(); } catch (Exception ignored) { }

@@ -37,6 +37,8 @@ struct Options {
     bool adb = true;
     bool virtualMonitor = true;
     enum class Transport { Auto, Usb, Adb } transport = Transport::Auto;
+    EncoderBackend encoder = EncoderBackend::Auto;
+    int vbvFrames = 3;
     bool list = false;
     bool penTest = false;
     int penMonitor = 0;
@@ -304,9 +306,12 @@ void runSession(SOCKET sock, const Options& opt) {
     ec.fps = opt.fps ? opt.fps : out.hz;
     ec.bitrateKbps = opt.bitrateKbps;
     ec.hevc = opt.hevc;
-    HwEncoder enc;
-    if (!enc.init(dev.Get(), ec)) return;
-    LOG("encoding %dx%d %s @ %d fps, %d kbps", encW, encH, ec.hevc ? "HEVC" : "H.264", ec.fps, ec.bitrateKbps);
+    ec.vbvFrames = opt.vbvFrames;
+    std::unique_ptr<VideoEncoder> encPtr = createEncoder(dev.Get(), ec, opt.encoder);
+    if (!encPtr) return;
+    VideoEncoder& enc = *encPtr;
+    LOG("encoding %dx%d %s @ %d fps, %d kbps with %s", encW, encH, ec.hevc ? "HEVC" : "H.264", ec.fps, ec.bitrateKbps,
+        enc.name());
 
     InputInjector inj;
     inj.init(mr, out.desc.DeviceName);
@@ -518,6 +523,9 @@ void usage() {
         "  --bitrate KBPS    target bitrate in kbit/s (default 40000)\n"
         "  --hevc            use HEVC instead of H.264\n"
         "  --no-adb          don't run 'adb reverse' / launch the app\n"
+        "  --encoder E       auto (default): NVENC directly if available, else Media Foundation;\n"
+        "                    nvenc / mf to force one\n"
+        "  --vbv N           max frame size in average frames' worth (default 3; 0 = encoder default)\n"
         "  --serial S        adb serial of the device to use (default: the only/first one)\n"
         "  --transport T     auto (default): direct USB network if the tablet is rooted, else adb tunnel;\n"
         "                    usb: direct USB network only; adb: adb tunnel only\n"
@@ -628,6 +636,13 @@ int main(int argc, char** argv) {
         else if (a == "--no-adb") opt.adb = false;
         else if (a == "--no-virtual") opt.virtualMonitor = false;
         else if (a == "--serial") _putenv_s("ANDROID_SERIAL", next());
+        else if (a == "--encoder") {
+            std::string e = next();
+            opt.encoder = e == "nvenc" ? EncoderBackend::NvEnc
+                          : e == "mf"  ? EncoderBackend::MediaFoundation
+                                       : EncoderBackend::Auto;
+        }
+        else if (a == "--vbv") opt.vbvFrames = std::atoi(next());
         else if (a == "--transport") {
             std::string t = next();
             if (t == "usb") opt.transport = Options::Transport::Usb;

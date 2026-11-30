@@ -9,3 +9,6 @@ driver/out/
 host/tools/*.exe
 host/tools/*.obj
 *.pfx
+android/release.jks
+android/keystore.properties
+*.jks

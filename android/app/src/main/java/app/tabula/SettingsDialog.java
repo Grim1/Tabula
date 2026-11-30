@@ -1,4 +1,4 @@
-package com.tabletdisplay;
+package app.tabula;
 
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -71,7 +71,7 @@ final class SettingsDialog {
         ScrollView sv = new ScrollView(a);
         sv.addView(col);
         AlertDialog dlg = new AlertDialog.Builder(a, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Tablet Display settings")
+                .setTitle("Tabula settings")
                 .setView(sv)
                 .setPositiveButton("Done", null)
                 .setOnDismissListener(d -> {

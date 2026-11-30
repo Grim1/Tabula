@@ -1,4 +1,4 @@
-// tabletdisplay host: streams one Windows monitor to the Android tablet over USB (adb reverse)
+// Tabula host: streams a Windows monitor to an Android tablet over USB
 // and injects the tablet's pen / touch input back into Windows.
 #include "common.h"
 
@@ -23,8 +23,13 @@
 #include "encoder.h"
 #include "inject.h"
 #include "protocol.h"
+#include "app.h"
+#include "tray.h"
 #include "usb_link.h"
 #include "virtual_monitor.h"
+
+// Performance stats every 2 s with --console or TD_STATS=1; otherwise one line per 30 s (keeps the log small).
+bool g_verboseStats = false;
 
 namespace {
 
@@ -35,6 +40,8 @@ struct Options {
     int bitrateKbps = 40000;
     bool hevc = false;
     bool codecSet = false, bitrateSet = false;  // given on the command line (overrides the tablet's settings)
+    bool encoderSet = false, transportSet = false, serialSet = false;  // override the tray's PC settings
+    bool console = false, noTray = false;
     bool adb = true;
     bool virtualMonitor = true;
     enum class Transport { Auto, Usb, Adb } transport = Transport::Auto;
@@ -273,7 +280,7 @@ void runInkTest(RECT r, int seconds, std::atomic<bool>& running) {
     DestroyWindow(hwnd);
 }
 
-void runSession(SOCKET sock, const Options& cliOpt) {
+void runSession(SOCKET sock, const Options& cliOpt, const char* transportName) {
     Connection conn(sock);
 
     uint8_t type;
@@ -305,6 +312,14 @@ void runSession(SOCKET sock, const Options& cliOpt) {
     if (hs.scalePct >= 25 && hs.scalePct < 100) {
         monW = (hello.screenW * hs.scalePct / 100) & ~7u;
         monH = (hello.screenH * hs.scalePct / 100) & ~1u;
+    }
+    // Optional device name after the settings (u16 length + UTF-8), e.g. "Galaxy Tab S8+".
+    std::string deviceName = "tablet";
+    size_t nameOff = sizeof(proto::Hello) + sizeof(proto::HelloSettings);
+    if (payload.size() >= nameOff + 2) {
+        uint16_t n;
+        std::memcpy(&n, payload.data() + nameOff, 2);
+        if (n && payload.size() >= nameOff + 2 + n) deviceName.assign((const char*)payload.data() + nameOff + 2, n);
     }
     if (knowsCaps)
         LOG("tablet settings: codec %s, %u Hz, %d kbps, resolution %ux%u (%u%%)", opt.hevc ? "HEVC" : "H.264",
@@ -385,6 +400,12 @@ void runSession(SOCKET sock, const Options& cliOpt) {
     VideoEncoder& enc = *encPtr;
     LOG("encoding %dx%d %s @ %d fps, %d kbps with %s", encW, encH, ec.hevc ? "HEVC" : "H.264", ec.fps, ec.bitrateKbps,
         enc.name());
+    {
+        char st[256];
+        std::snprintf(st, sizeof(st), "Connected: %s - %s, %s %dx%d @ %d Hz", deviceName.c_str(), transportName,
+                      ec.hevc ? "HEVC" : "H.264", encW, encH, ec.fps);
+        setStatus(st);
+    }
 
     InputInjector inj;
     inj.init(mr, out.desc.DeviceName);
@@ -460,9 +481,14 @@ void runSession(SOCKET sock, const Options& cliOpt) {
                         clockValid = true;
                     }
                     break;
-                case proto::C_STATS:
-                    LOG("  tablet: %.*s", (int)p.size(), (const char*)p.data());
+                case proto::C_STATS: {
+                    static int64_t lastTabletLog = 0;
+                    if (g_verboseStats || nowUs() - lastTabletLog > 30000000) {
+                        LOG("  tablet: %.*s", (int)p.size(), (const char*)p.data());
+                        lastTabletLog = nowUs();
+                    }
                     break;
+                }
                 default:
                     break;
             }
@@ -519,7 +545,7 @@ void runSession(SOCKET sock, const Options& cliOpt) {
     int64_t lastImageUs = 0;
     int refines = 0;
 
-    while (running) {
+    while (running && !g_quit && !g_restart) {
         // Block on the encoder only while it is busy; otherwise just collect finished output.
         if (!enc.pump(!enc.wantsInput(), onOutput)) break;
         if (!enc.wantsInput()) continue;
@@ -599,10 +625,16 @@ void runSession(SOCKET sock, const Options& cliOpt) {
 
         if (now - statT > 2000000) {
             double s = (now - statT) / 1e6;
+            static int64_t lastHostLog = 0;
+            if (g_verboseStats || now - lastHostLog > 30000000) {
+            lastHostLog = now;
             LOG("  host: desktop %.1f fps, sent %.1f fps, %.1f Mbit/s, encode %.1f ms (max %.1f), present->sent %.1f ms (max %.1f), "
                 "pen %u, touch %u",
                 cap.takeDesktopFrames() / s, framesOut / s, bytesOut * 8 / s / 1e6, encMs.avg(), encMs.max, capMs.avg(), capMs.max,
-                penMsgs.exchange(0), touchMsgs.exchange(0));
+                penMsgs.load(), touchMsgs.load());
+            }
+            penMsgs = 0;
+            touchMsgs = 0;
             {
                 std::lock_guard<std::mutex> lk(penStatMu);
                 auto summary = [](std::vector<double>& v) {
@@ -631,17 +663,18 @@ void runSession(SOCKET sock, const Options& cliOpt) {
     reader.join();
     if (motion.joinable()) motion.join();
     LOG("session ended");
+    setStatus("Waiting for a device...");
 }
 
 void runAdbSetup(bool launchApp) {
     char cmd[128];
     std::snprintf(cmd, sizeof(cmd), "adb reverse tcp:%u tcp:%u >nul 2>&1", proto::kPort, proto::kPort);
     system(cmd);
-    if (launchApp) system("adb shell am start -n com.tabletdisplay/.MainActivity >nul 2>&1");
+    if (launchApp) system("adb shell am start -n app.tabula/.MainActivity >nul 2>&1");
 }
 
 void usage() {
-    LOG("usage: tabletdisplay [options]\n"
+    LOG("usage: tabula [options]  (no options: tray app)\n"
         "  --list            list monitors and exit\n"
         "  --display N       stream monitor N from --list (default: auto)\n"
         "  --size WxH        encode resolution (default: monitor resolution)\n"
@@ -656,7 +689,9 @@ void usage() {
         "  --serial S        adb serial of the device to use (default: the only/first one)\n"
         "  --transport T     auto (default): direct USB network if the tablet is rooted, else adb tunnel;\n"
         "                    usb: direct USB network only; adb: adb tunnel only\n"
-        "  --no-virtual      don't create the virtual monitor (stream an existing one)");
+        "  --no-virtual      don't create the virtual monitor (stream an existing one)\n"
+        "  --console         show the log in a console window\n"
+        "  --no-tray         run without the tray icon (e.g. from a script)");
 }
 
 
@@ -749,68 +784,45 @@ int runPenTest(int display) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    Options opt;
-    for (int i = 1; i < argc; i++) {
-        std::string a = argv[i];
-        auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
-        if (a == "--list") opt.list = true;
-        else if (a == "--display") opt.display = std::atoi(next());
-        else if (a == "--size") std::sscanf(next(), "%dx%d", &opt.encW, &opt.encH);
-        else if (a == "--fps") opt.fps = std::atoi(next());
-        else if (a == "--bitrate") opt.bitrateKbps = std::atoi(next()), opt.bitrateSet = true;
-        else if (a == "--hevc") opt.hevc = opt.codecSet = true;
-        else if (a == "--h264") opt.hevc = false, opt.codecSet = true;
-        else if (a == "--no-adb") opt.adb = false;
-        else if (a == "--no-virtual") opt.virtualMonitor = false;
-        else if (a == "--serial") _putenv_s("ANDROID_SERIAL", next());
-        else if (a == "--encoder") {
-            std::string e = next();
-            opt.encoder = e == "nvenc" ? EncoderBackend::NvEnc
-                          : e == "mf"  ? EncoderBackend::MediaFoundation
-                                       : EncoderBackend::Auto;
+std::atomic<bool> g_serviceDone{false};
+
+
+// The streaming service: finds the device, connects (USB network or adb tunnel) and runs sessions until quit.
+void serviceLoop(Options opt, SOCKET ls) {
+    const Options cli = opt;
+    // PC settings from the tray (settings.ini); options given on the command line win.
+    auto applySettings = [&]() {
+        PcSettings ps = PcSettings::load();
+        if (!cli.encoderSet) opt.encoder = ps.encoder;
+        if (!cli.transportSet)
+            opt.transport = ps.transport == PcSettings::Transport::Usb   ? Options::Transport::Usb
+                            : ps.transport == PcSettings::Transport::Adb ? Options::Transport::Adb
+                                                                         : Options::Transport::Auto;
+        if (!cli.serialSet) {
+            std::string serial = ps.serial;
+            if (serial.empty() && opt.adb) {
+                // With several devices attached, adb needs to be told which one: take the first.
+                std::vector<std::string> serials;
+                if (FILE* p = _popen("adb devices 2>nul", "r")) {
+                    char line[256];
+                    while (fgets(line, sizeof(line), p)) {
+                        char sr[128], state[64];
+                        if (std::sscanf(line, "%127s %63s", sr, state) == 2 && std::strcmp(state, "device") == 0)
+                            serials.push_back(sr);
+                    }
+                    _pclose(p);
+                }
+                if (serials.size() > 1) {
+                    LOG("%zu devices attached; using %s (pick another in the Device menu)", serials.size(),
+                        serials[0].c_str());
+                    serial = serials[0];
+                }
+            }
+            _putenv_s("ANDROID_SERIAL", serial.c_str());  // empty = unset: adb uses the only device
         }
-        else if (a == "--vbv") opt.vbvFrames = std::atoi(next());
-        else if (a == "--transport") {
-            std::string t = next();
-            if (t == "usb") opt.transport = Options::Transport::Usb;
-            else if (t == "adb") opt.transport = Options::Transport::Adb;
-            else opt.transport = Options::Transport::Auto;
-        }
-        else if (a == "--pen-test") opt.penTest = true;
-        else if (a == "--pen-monitor") opt.penMonitor = std::atoi(next());
-        else {
-            usage();
-            return a == "--help" || a == "-h" ? 0 : 1;
-        }
-    }
-
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    MFStartup(MF_VERSION, MFSTARTUP_LITE);
-    WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
-
-    LOG("monitors:");
-    printOutputs(enumerateOutputs());
-    if (opt.list) return 0;
-    if (opt.penTest) return runPenTest(opt.display);
-    if (opt.penMonitor) return runPenMonitor(opt.penMonitor);
-
-    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
-    timeBeginPeriod(1);
-
-    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    BOOL yes = TRUE;
-    setsockopt(ls, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&yes, sizeof(yes));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(proto::kPort);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(ls, (sockaddr*)&addr, sizeof(addr)) != 0 || listen(ls, 1) != 0) {
-        LOG("cannot listen on 127.0.0.1:%u (already running?)", proto::kPort);
-        return 1;
-    }
+    };
+    applySettings();
+    setStatus("Waiting for a device...");
 
     auto tune = [](SOCKET s) {
         int nd = 1;
@@ -819,30 +831,20 @@ int main(int argc, char** argv) {
         setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char*)&sb, sizeof(sb));
     };
 
-    // With several devices attached, adb needs to be told which one (ANDROID_SERIAL is read by every adb call).
-    if (opt.adb && !std::getenv("ANDROID_SERIAL")) {
-        std::vector<std::string> serials;
-        if (FILE* p = _popen("adb devices 2>nul", "r")) {
-            char line[256];
-            while (fgets(line, sizeof(line), p)) {
-                char serial[128], state[64];
-                if (std::sscanf(line, "%127s %63s", serial, state) == 2 && std::strcmp(state, "device") == 0)
-                    serials.push_back(serial);
-            }
-            _pclose(p);
-        }
-        if (serials.size() > 1) {
-            LOG("%zu devices attached; using %s (pick another with --serial)", serials.size(), serials[0].c_str());
-            _putenv_s("ANDROID_SERIAL", serials[0].c_str());
-        }
-    }
-
     // Direct USB networking needs adb (for setup) and root on the tablet; without them use the adb tunnel.
     bool tryUsb = opt.adb && opt.transport != Options::Transport::Adb;
     bool appLaunched = false;
     bool reverseActive = false;
     int64_t lastAdb = 0;
-    for (;;) {
+    while (!g_quit) {
+        if (g_restart.exchange(false)) {
+            applySettings();
+            tryUsb = opt.adb && opt.transport != Options::Transport::Adb;
+            appLaunched = false;
+            if (reverseActive) system("adb reverse --remove-all >nul 2>&1");
+            reverseActive = false;
+            LOG("settings changed: restarting");
+        }
         if (tryUsb) {
             UsbLink link = setupUsbLink();
             if (link.result == UsbLink::Ok) {
@@ -851,27 +853,29 @@ int main(int argc, char** argv) {
                     reverseActive = false;
                 }
                 if (!appLaunched) {
-                    system("adb shell am start -n com.tabletdisplay/.MainActivity >nul 2>&1");
+                    system("adb shell am start -n app.tabula/.MainActivity >nul 2>&1");
                     appLaunched = true;
                 }
                 LOG("waiting for the tablet app on [%s%%%u]:%u (USB network) ...", link.tabletAddr.c_str(),
                     link.ifIndex, kDirectPort);
                 SOCKET s = INVALID_SOCKET;
-                for (int i = 0; i < 10 && s == INVALID_SOCKET; i++) {
+                for (int i = 0; i < 10 && s == INVALID_SOCKET && !g_quit && !g_restart; i++) {
                     s = connectUsbLink(link, 1000);
                     if (s == INVALID_SOCKET) Sleep(1000);
                 }
                 if (s != INVALID_SOCKET) {
                     LOG("connected over the USB network");
                     tune(s);
-                    runSession(s, opt);
+                    runSession(s, opt, "USB network");
                     continue;
                 }
                 LOG("tablet app not reachable over the USB network");
             } else if (link.result == UsbLink::NoRoot) {
                 if (opt.transport == Options::Transport::Usb) {
                     LOG("--transport usb needs root on the tablet");
-                    return 1;
+                    setStatus("USB network needs a rooted device (Connection menu)");
+                    Sleep(3000);
+                    continue;
                 }
                 LOG("tablet is not rooted: using the adb tunnel");
                 tryUsb = false;
@@ -895,7 +899,7 @@ int main(int argc, char** argv) {
         }
         // Wait a few seconds for the app; in auto mode then give the USB network another chance.
         int64_t until = nowUs() + (tryUsb ? 5000000 : 3000000);
-        while (nowUs() < until) {
+        while (nowUs() < until && !g_quit && !g_restart) {
             fd_set fds;
             FD_ZERO(&fds);
             FD_SET(ls, &fds);
@@ -905,9 +909,114 @@ int main(int argc, char** argv) {
             if (s == INVALID_SOCKET) continue;
             LOG("connected over the adb tunnel");
             tune(s);
-            runSession(s, opt);
+            runSession(s, opt, "adb tunnel");
             lastAdb = 0;
             break;
         }
     }
+    g_serviceDone = true;
+}
+
+// A GUI-subsystem app has no console. Started from a terminal, log to it; --console opens one.
+void attachConsole(bool create) {
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if (h && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN) return;  // already redirected
+    if (AttachConsole(ATTACH_PARENT_PROCESS) || (create && AllocConsole())) {
+        freopen("CONOUT$", "w", stderr);
+        freopen("CONOUT$", "w", stdout);
+    }
+}
+
+int main(int argc, char** argv) {
+    bool wantConsole = false;
+    for (int i = 1; i < argc; i++) wantConsole |= std::strcmp(argv[i], "--console") == 0;
+    attachConsole(wantConsole);
+    g_verboseStats = wantConsole || std::getenv("TD_STATS") != nullptr;
+    Options opt;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
+        if (a == "--list") opt.list = true;
+        else if (a == "--display") opt.display = std::atoi(next());
+        else if (a == "--size") std::sscanf(next(), "%dx%d", &opt.encW, &opt.encH);
+        else if (a == "--fps") opt.fps = std::atoi(next());
+        else if (a == "--bitrate") opt.bitrateKbps = std::atoi(next()), opt.bitrateSet = true;
+        else if (a == "--hevc") opt.hevc = opt.codecSet = true;
+        else if (a == "--h264") opt.hevc = false, opt.codecSet = true;
+        else if (a == "--no-adb") opt.adb = false;
+        else if (a == "--no-virtual") opt.virtualMonitor = false;
+        else if (a == "--serial") _putenv_s("ANDROID_SERIAL", next()), opt.serialSet = true;
+        else if (a == "--console") opt.console = true;
+        else if (a == "--no-tray") opt.noTray = true;
+        else if (a == "--encoder") {
+            std::string e = next();
+            opt.encoder = e == "nvenc" ? EncoderBackend::NvEnc
+                          : e == "mf"  ? EncoderBackend::MediaFoundation
+                                       : EncoderBackend::Auto;
+            opt.encoderSet = true;
+        }
+        else if (a == "--vbv") opt.vbvFrames = std::atoi(next());
+        else if (a == "--transport") {
+            std::string t = next();
+            if (t == "usb") opt.transport = Options::Transport::Usb;
+            else if (t == "adb") opt.transport = Options::Transport::Adb;
+            else opt.transport = Options::Transport::Auto;
+            opt.transportSet = true;
+        }
+        else if (a == "--pen-test") opt.penTest = true;
+        else if (a == "--pen-monitor") opt.penMonitor = std::atoi(next());
+        else {
+            usage();
+            return a == "--help" || a == "-h" ? 0 : 1;
+        }
+    }
+
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    LOG("monitors:");
+    printOutputs(enumerateOutputs());
+    if (opt.list) return 0;
+    if (opt.penTest) return runPenTest(opt.display);
+    if (opt.penMonitor) return runPenMonitor(opt.penMonitor);
+
+    // One instance at a time (e.g. "Start with Windows" plus a manual start).
+    CreateMutexW(nullptr, FALSE, L"Local\\Tabula.Host");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        LOG("Tabula is already running");
+        if (!opt.noTray)
+            MessageBoxW(nullptr, L"Tabula is already running. Look for its icon in the taskbar's tray area.", L"Tabula",
+                        MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
+
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    timeBeginPeriod(1);
+
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    BOOL yes = TRUE;
+    setsockopt(ls, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(proto::kPort);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(ls, (sockaddr*)&addr, sizeof(addr)) != 0 || listen(ls, 1) != 0) {
+        LOG("cannot listen on 127.0.0.1:%u (already running?)", proto::kPort);
+        return 1;
+    }
+
+    if (opt.noTray) {
+        serviceLoop(opt, ls);
+        return 0;
+    }
+    std::thread service([opt, ls] { serviceLoop(opt, ls); });
+    runTray();  // until Quit
+    g_quit = true;
+    // Give the service a moment to end the session cleanly (unplugs the virtual monitor); exiting also does.
+    for (int i = 0; i < 40 && !g_serviceDone; i++) Sleep(100);
+    if (g_serviceDone) service.join(); else service.detach();
+    return 0;
 }

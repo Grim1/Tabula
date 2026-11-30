@@ -26,7 +26,7 @@ All integers and floats are little-endian.
 
 | type | name     | payload |
 |------|----------|---------|
-| 0x10 | HELLO    | `u32 version, u32 screenW, u32 screenH, u32 refreshHz`; from v2 also `u32 codec` (0 auto, 1 H.264, 2 HEVC), `u32 fps`, `u32 bitrateKbps`, `u32 scalePct`, `u32 caps` (bit 0: can decode HEVC). 0 = host default. |
+| 0x10 | HELLO    | `u32 version, u32 screenW, u32 screenH, u32 refreshHz`; from v2 also `u32 codec` (0 auto, 1 H.264, 2 HEVC), `u32 fps`, `u32 bitrateKbps`, `u32 scalePct`, `u32 caps` (bit 0: can decode HEVC), then `u16 len` + UTF-8 device name (shown in the PC tray). 0 = host default. |
 | 0x11 | PEN      | `u8 action, u8 buttons, f32 x, f32 y, f32 pressure, f32 tiltX, f32 tiltY, f32 rotation, u64 eventTimeNs` |
 | 0x12 | TOUCH    | `u8 count`, then `count` × (`u32 id, u8 state, f32 x, f32 y`) — the full list of active finger contacts. |
 | 0x13 | KEYFRAME | empty — asks the encoder for an IDR frame (sent after a decoder hiccup). |

@@ -1,4 +1,4 @@
-package com.tabletdisplay;
+package app.tabula;
 
 import android.app.Activity;
 import android.graphics.Color;

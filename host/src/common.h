@@ -11,11 +11,9 @@
 
 using Microsoft::WRL::ComPtr;
 
-#define LOG(...)                         \
-    do {                                 \
-        std::fprintf(stderr, __VA_ARGS__); \
-        std::fputc('\n', stderr);        \
-    } while (0)
+// Logs a line to stderr (if attached) and to %LOCALAPPDATA%\Tabula\tabula.log.
+void logLine(const char* fmt, ...);
+#define LOG(...) logLine(__VA_ARGS__)
 
 // Log and return false from the enclosing function when an HRESULT fails.
 #define HR_CHECK(expr)                                                         \

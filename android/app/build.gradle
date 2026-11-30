@@ -3,21 +3,37 @@ plugins {
 }
 
 android {
-    namespace = 'com.tabletdisplay'
+    namespace = 'app.tabula'
     compileSdk = 35
 
     defaultConfig {
-        applicationId = 'com.tabletdisplay'
+        applicationId = 'app.tabula'
         minSdk = 34
         targetSdk = 35
         versionCode = 1
         versionName = '0.1'
     }
 
+    // Release signing key: android/release.jks + android/keystore.properties (both git-ignored, back them up).
+    // Without them, release builds are signed with the debug key.
+    def ksFile = rootProject.file('keystore.properties')
+    signingConfigs {
+        if (ksFile.exists()) {
+            def ks = new Properties()
+            ksFile.withInputStream { ks.load(it) }
+            release {
+                storeFile = rootProject.file(ks['storeFile'])
+                storePassword = ks['storePassword']
+                keyAlias = ks['keyAlias']
+                keyPassword = ks['keyPassword']
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled = false
-            signingConfig = signingConfigs.debug
+            signingConfig = ksFile.exists() ? signingConfigs.release : signingConfigs.debug
         }
     }
 

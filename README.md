@@ -1,6 +1,8 @@
-# Tablet Display
+# Tabula
 
-Use an Android tablet (built for a Galaxy Tab S8+ with S Pen) as an extra PC screen **and** a pressure-sensitive
+<img src="docs/icon.png" width="96" align="right" alt="Tabula icon">
+
+*Tabula* (Latin: writing tablet). Use an Android tablet (built for a Galaxy Tab S8+ with S Pen) as an extra PC screen **and** a pressure-sensitive
 pen tablet over USB. Every part is our own code. The only outside pieces are Windows' and Android's built-in
 APIs and `adb`.
 
@@ -70,9 +72,13 @@ the tablet toggles it (the PC never sees that key). The setting is remembered.
 ```powershell
 cd android
 $env:JAVA_HOME = "C:\Program Files\Android\Android Studio1\jbr"
-.\gradlew assembleDebug --offline
-adb install -r app\build\outputs\apk\debug\app-debug.apk
+.\gradlew assembleRelease --offline
+adb install -r app\build\outputs\apk\release\app-release.apk
 ```
+
+The release build is signed with our own key: `android/release.jks` + `android/keystore.properties`. Both are
+git-ignored. **Back them up together**: Android only accepts updates to an installed app that are signed with the
+same key. Without them the release build falls back to the debug key.
 
 **Windows host** (VS 2019 Build Tools, which include CMake and Ninja):
 
@@ -80,20 +86,30 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 host\build.bat
 ```
 
+**Icons** (app icon, tray/exe icon and `docs/icon.png`) are generated from one design:
+`python tools/make_icons.py` (needs Pillow).
+
 ## Run
 
-Plug in the tablet, then:
+Start `host\build\tabula.exe`. It runs in the tray (no window) and waits for a device: plug in the tablet and
+it launches the app on it, creates the virtual monitor and starts streaming. It reconnects by itself after
+unplugging or when the tablet screen turns off. Quitting removes the virtual monitor.
 
-```powershell
-host\build\tabletdisplay.exe --list
-```
+**Tray menu** (click the Tabula icon):
 
-```powershell
-host\build\tabletdisplay.exe --display 1
-```
+* Status, e.g. "Connected: Galaxy Tab S8+ - USB network, HEVC 2800x1752 @ 120 Hz"
+* **Encoder**: Auto (NVENC if available) / NVIDIA NVENC / Media Foundation (any GPU)
+* **Connection**: Auto / USB network (rooted devices) / adb tunnel (any device)
+* **Device**: first connected device, or a specific one from the list
+* **Start with Windows**: runs Tabula at sign-in (per user, no admin)
+* **Open log**: `%LOCALAPPDATA%\Tabula\tabula.log`
+* **Quit Tabula**
 
-The host launches the app on the tablet and reconnects automatically after unplugging or when the tablet
-screen turns off.
+PC settings are stored in `%APPDATA%\Tabula\settings.ini`. Changing one restarts the session. The stream settings
+(codec, quality, resolution, ...) are chosen on the tablet, see above.
+
+From a terminal: `tabula.exe --console` shows the log live. `--no-tray` runs without the tray icon. `--list`
+lists the monitors.
 
 ### Transport (`--transport auto|usb|adb`)
 
@@ -112,9 +128,10 @@ The NCM USB mode doesn't work on this Samsung: it declares the whole device as a
 Samsung's Windows driver then fails with Code 10, taking adb down too until a replug. Samsung's RNDIS mode
 (`04E8:6864`, the one USB tethering uses) works with their driver, including adb.
 
-Options: `--display N`, `--size WxH` (encode resolution), `--hevc`, `--bitrate KBPS` (default 40000),
+Command-line options (they override the tray settings): `--display N`, `--size WxH` (encode resolution), `--hevc`, `--bitrate KBPS` (default 40000),
 `--encoder auto|nvenc|mf`, `--vbv N`,
-`--fps N`, `--transport auto|usb|adb`, `--serial S` (which adb device, when several are attached), `--no-adb`.
+`--fps N`, `--transport auto|usb|adb`, `--serial S` (which adb device, when several are attached), `--no-adb`,
+`--console`, `--no-tray`. `TD_STATS=1` logs the performance stats every 2 s (otherwise every 30 s).
 Diagnostics: `--pen-test` and `--pen-monitor SECONDS` open a window covering all monitors and log the pen
 events Windows delivers. Injected input can only land in that window. Set `TD_DEBUG=1` to log every
 incoming pen sample.

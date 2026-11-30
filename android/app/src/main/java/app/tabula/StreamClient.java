@@ -1,4 +1,4 @@
-package com.tabletdisplay;
+package app.tabula;
 
 import android.media.MediaCodec;
 import android.media.MediaFormat;
@@ -30,7 +30,7 @@ import java.util.concurrent.LinkedBlockingQueue;
  * See PROTOCOL.md in the repository root for the message format.
  */
 final class StreamClient {
-    static final String TAG = "TabletDisplay";
+    static final String TAG = "Tabula";
     static final int PORT = 47800;         // adb tunnel: we connect to 127.0.0.1:PORT, adb forwards to the PC
     static final int DIRECT_PORT = 47801;  // USB network (rooted setup): the PC connects to us
     static final int VERSION = 2;  // v2: HELLO carries the stream settings
@@ -191,7 +191,7 @@ final class StreamClient {
             try {
                 if (s == null) {
                     // No direct connection waiting: try the adb tunnel.
-                    listener.onStatus("Waiting for PC host on USB…\n(run tabletdisplay.exe on the PC)", false);
+                    listener.onStatus("Waiting for PC host on USB…\n(start Tabula on the PC)", false);
                     s = new Socket();
                     s.setTcpNoDelay(true);
                     s.setReceiveBufferSize(4 << 20);
@@ -230,10 +230,13 @@ final class StreamClient {
         Thread pinger = new Thread(this::pingLoop, "td-ping");
         pinger.start();
 
-        ByteBuffer hello = newMessage(C_HELLO, 36);
+        byte[] name = settings.deviceName.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (name.length > 200) name = java.util.Arrays.copyOf(name, 200);
+        ByteBuffer hello = newMessage(C_HELLO, 36 + 2 + name.length);
         hello.putInt(VERSION).putInt(screenW).putInt(screenH).putInt(refreshHz);
         hello.putInt(settings.codec()).putInt(settings.fps()).putInt(settings.bitrateKbps()).putInt(settings.scalePct());
         hello.putInt(Settings.canDecodeHevc() ? 1 : 0);  // capability bits
+        hello.putShort((short) name.length).put(name);    // shown in the PC's tray
         send(hello.array());
 
         try {

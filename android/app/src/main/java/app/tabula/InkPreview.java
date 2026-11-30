@@ -1,4 +1,4 @@
-package com.tabletdisplay;
+package app.tabula;
 
 import android.content.Context;
 import android.graphics.Canvas;

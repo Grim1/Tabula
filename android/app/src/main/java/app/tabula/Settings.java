@@ -1,4 +1,4 @@
-package com.tabletdisplay;
+package app.tabula;
 
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -16,8 +16,15 @@ final class Settings {
     static final int[] SCALES = {100, 75, 50};
 
     private final SharedPreferences p;
+    /** The name the user gave this device (Settings > About), shown in the PC's tray; model as fallback. */
+    final String deviceName;
 
-    Settings(Context c) { p = c.getSharedPreferences("tabletdisplay", Context.MODE_PRIVATE); }
+    Settings(Context c) {
+        p = c.getSharedPreferences("tabula", Context.MODE_PRIVATE);
+        String n = android.provider.Settings.Global.getString(c.getContentResolver(),
+                android.provider.Settings.Global.DEVICE_NAME);
+        deviceName = n != null && !n.isEmpty() ? n : android.os.Build.MODEL;
+    }
 
     // ---- stream (sent to the PC; changing one reconnects)
     int codec() { return p.getInt("codec", CODEC_AUTO); }

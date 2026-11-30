@@ -1,5 +1,6 @@
 ;
-; TabletDisplayDriver.inf - virtual monitor (Indirect Display, UMDF) for the Tablet Display host.
+; TabletDisplayDriver.inf - virtual monitor (Indirect Display, UMDF) for Tabula.
+; File, service and hardware-ID names keep the old "TabletDisplay" spelling so existing installs update in place.
 ;
 
 [Version]
@@ -62,9 +63,9 @@ ServiceBinary = %13%\TabletDisplayDriver.dll
 UmdfExtensions = IddCx0102
 
 [Strings]
-ManufacturerName  = "Tablet Display"
-DiskName          = "Tablet Display Driver Disk"
-DeviceName        = "Tablet Display Virtual Monitor"
+ManufacturerName  = "Tabula"
+DiskName          = "Tabula Driver Disk"
+DeviceName        = "Tabula Virtual Display"
 WudfRdDisplayName = "Windows Driver Foundation - User-mode Driver Framework Reflector"
 REG_MULTI_SZ      = 0x00010000
 REG_SZ            = 0x00000000

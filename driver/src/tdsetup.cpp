@@ -1,4 +1,4 @@
-// tdsetup: creates/removes the root-enumerated "Tablet Display Virtual Monitor" device (what `devcon install`
+// tdsetup: creates/removes the root-enumerated "Tabula Virtual Display" device (what `devcon install`
 // would do). Must run elevated.
 //
 //   tdsetup install <path\to\TabletDisplayDriver.inf>

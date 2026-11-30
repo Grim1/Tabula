@@ -153,7 +153,7 @@ pwsh -File driver\install.ps1
 ```
 
 It asks for UAC, trusts the certificate on this PC (Trusted Root + Trusted Publishers), creates the device
-*Tablet Display Virtual Monitor* (under Display adapters) and installs the driver. To remove everything:
+*Tabula Virtual Display* (under Display adapters) and installs the driver. To remove everything:
 
 ```powershell
 pwsh -File driver\uninstall.ps1 -RemoveCertificate

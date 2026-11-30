@@ -1,4 +1,4 @@
-// Tablet Display virtual monitor: an Indirect Display (IddCx) user-mode driver.
+// Tabula virtual monitor: an Indirect Display (IddCx) user-mode driver.
 //
 // It creates one virtual monitor on demand. The host (tabletdisplay.exe) opens the device interface,
 // sends IOCTL_TD_PLUG with the tablet's resolution/refresh rate, and Windows gets a new monitor it can
@@ -91,8 +91,9 @@ std::vector<BYTE> makeEdid() {
     // Display name (13 characters max).
     const BYTE nameHdr[] = {0x00, 0x00, 0x00, 0xFC, 0x00};
     memcpy(&e[72], nameHdr, 5);
-    const char name[] = "TabletDisplay";
-    for (int i = 0; i < 13; i++) e[77 + i] = (BYTE)name[i];
+    const char name[] = "Tabula";  // shown as the monitor's name in Windows' display settings
+    const int len = (int)sizeof(name) - 1;
+    for (int i = 0; i < 13; i++) e[77 + i] = i < len ? (BYTE)name[i] : i == len ? 0x0A : 0x20;  // EDID padding
     // Range limits: 24-240 Hz vertical, 1-255 kHz horizontal, 2550 MHz max pixel clock.
     const BYTE range[] = {0x00, 0x00, 0x00, 0xFD, 0x00, 24, 240, 1, 255, 255, 0x00, 0x0A,
                           0x20, 0x20, 0x20, 0x20, 0x20, 0x20};
@@ -577,8 +578,8 @@ NTSTATUS EvtDeviceD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
     caps.EndPointDiagnostics.Size = sizeof(caps.EndPointDiagnostics);
     caps.EndPointDiagnostics.GammaSupport = IDDCX_FEATURE_IMPLEMENTATION_NONE;
     caps.EndPointDiagnostics.TransmissionType = IDDCX_TRANSMISSION_TYPE_WIRED_OTHER;
-    caps.EndPointDiagnostics.pEndPointFriendlyName = L"Tablet Display";
-    caps.EndPointDiagnostics.pEndPointManufacturerName = L"Tablet Display";
+    caps.EndPointDiagnostics.pEndPointFriendlyName = L"Tabula";
+    caps.EndPointDiagnostics.pEndPointManufacturerName = L"Tabula";
     caps.EndPointDiagnostics.pEndPointModelName = L"Virtual Monitor";
     caps.EndPointDiagnostics.pFirmwareVersion = &ver;
     caps.EndPointDiagnostics.pHardwareVersion = &ver;

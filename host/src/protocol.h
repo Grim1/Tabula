@@ -1,0 +1,49 @@
+// Wire protocol shared with the Android client. See PROTOCOL.md.
+#pragma once
+#include <cstdint>
+
+namespace proto {
+
+constexpr uint16_t kPort = 47800;
+constexpr uint32_t kVersion = 1;
+
+enum MsgType : uint8_t {
+    H_CONFIG = 0x01,
+    H_VIDEO = 0x02,
+    H_CURSOR_POS = 0x03,
+    H_CURSOR_SHAPE = 0x04,
+    H_PONG = 0x05,
+
+    C_HELLO = 0x10,
+    C_PEN = 0x11,
+    C_TOUCH = 0x12,
+    C_KEYFRAME = 0x13,
+    C_PING = 0x14,
+};
+
+enum Codec : uint32_t { CODEC_H264 = 0, CODEC_HEVC = 1 };
+enum VideoFlags : uint8_t { VF_KEY = 1, VF_CONFIG = 2 };
+enum PenAction : uint8_t { PEN_HOVER = 0, PEN_DOWN = 1, PEN_MOVE = 2, PEN_UP = 3, PEN_LEAVE = 4 };
+enum PenButtons : uint8_t { PB_BARREL = 1, PB_ERASER = 2 };
+enum TouchState : uint8_t { T_DOWN = 1, T_MOVE = 2, T_UP = 3 };
+
+#pragma pack(push, 1)
+struct Hello {
+    uint32_t version, screenW, screenH, refreshHz;
+};
+struct PenMsg {
+    uint8_t action, buttons;
+    float x, y, pressure, tiltX, tiltY, rotation;
+    uint64_t timeNs;
+};
+struct TouchPt {
+    uint32_t id;
+    uint8_t state;
+    float x, y;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(PenMsg) == 34);
+static_assert(sizeof(TouchPt) == 13);
+
+}  // namespace proto

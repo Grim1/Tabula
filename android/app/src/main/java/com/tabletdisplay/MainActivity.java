@@ -1,0 +1,329 @@
+package com.tabletdisplay;
+
+import android.app.Activity;
+import android.graphics.Color;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.SparseArray;
+import android.view.Display;
+import android.view.Gravity;
+import android.view.InputDevice;
+import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+
+import java.nio.ByteBuffer;
+
+public class MainActivity extends Activity implements SurfaceHolder.Callback, StreamClient.Listener {
+
+    // pen actions / buttons, see PROTOCOL.md
+    private static final int PEN_HOVER = 0, PEN_DOWN = 1, PEN_MOVE = 2, PEN_UP = 3, PEN_LEAVE = 4;
+    private static final int PB_BARREL = 1, PB_ERASER = 2;
+    private static final int T_DOWN = 1, T_MOVE = 2, T_UP = 3;
+    private static final int PEN_MSG_LEN = 2 + 6 * 4 + 8;
+
+    /** Hover-exit is delayed this long so pen touchdown (exit → down) doesn't flicker out of range. */
+    private static final long LEAVE_DELAY_MS = 120;
+    /** Finger input is ignored while the pen is near the screen and this long after (palm rejection). */
+    private static final long PALM_REJECT_MS = 400;
+
+    private SurfaceView surfaceView;
+    private CursorOverlay cursor;
+    private TextView status;
+    private StreamClient client;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+
+    private boolean penInRange;
+    private long penLeftAt;
+    private float lastPenX, lastPenY;
+    private final Runnable penLeave = () -> {
+        penInRange = false;
+        penLeftAt = SystemClock.uptimeMillis();
+        sendSinglePen(PEN_LEAVE, 0, lastPenX, lastPenY, 0, 0, 0, 0, System.nanoTime());
+    };
+
+    /** Android pointer id -> last normalised position, for fingers currently down. */
+    private final SparseArray<float[]> activeTouches = new SparseArray<>();
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        // Ask for the highest refresh mode the panel offers.
+        Display d = getDisplay();
+        if (d != null) {
+            Display.Mode best = d.getMode();
+            for (Display.Mode m : d.getSupportedModes())
+                if (m.getRefreshRate() > best.getRefreshRate()) best = m;
+            lp.preferredDisplayModeId = best.getModeId();
+        }
+        getWindow().setAttributes(lp);
+        getWindow().setDecorFitsSystemWindows(false);
+
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+
+        surfaceView = new SurfaceView(this);
+        surfaceView.getHolder().addCallback(this);
+        root.addView(surfaceView, new FrameLayout.LayoutParams(-1, -1));
+
+        cursor = new CursorOverlay(this);
+        root.addView(cursor, new FrameLayout.LayoutParams(-1, -1));
+
+        status = new TextView(this);
+        status.setTextColor(0xFFB0B0B0);
+        status.setTextSize(20);
+        status.setGravity(Gravity.CENTER);
+        root.addView(status, new FrameLayout.LayoutParams(-1, -1));
+
+        setContentView(root);
+
+        // Deliver stylus/touch samples as soon as they arrive instead of once per vsync.
+        root.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER);
+        inputView = root;
+    }
+
+    private View inputView;
+
+    // Input is taken at the Activity level so overlay views can never swallow it.
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        onMotion(inputView, ev);
+        return true;
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent ev) {
+        if (ev.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) {
+            onMotion(inputView, ev);
+            return true;
+        }
+        return super.dispatchGenericMotionEvent(ev);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        hideSystemBars();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) hideSystemBars();
+    }
+
+    private void hideSystemBars() {
+        WindowInsetsController c = getWindow().getInsetsController();
+        if (c != null) {
+            c.hide(WindowInsets.Type.systemBars());
+            c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        }
+    }
+
+    // ------------------------------------------------------------------ surface lifecycle
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+        Surface s = holder.getSurface();
+        Display d = getDisplay();
+        float hz = d != null ? d.getRefreshRate() : 60f;
+        try {
+            s.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+        } catch (Exception ignored) { }
+        int w = surfaceView.getWidth(), h = surfaceView.getHeight();
+        if (w == 0 || h == 0) {
+            w = getResources().getDisplayMetrics().widthPixels;
+            h = getResources().getDisplayMetrics().heightPixels;
+        }
+        client = new StreamClient(s, Math.max(w, h), Math.min(w, h), Math.round(hz), this);
+        client.start();
+    }
+
+    @Override public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) { }
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        if (client != null) {
+            client.stop();
+            client = null;
+        }
+    }
+
+    // ------------------------------------------------------------------ StreamClient.Listener
+
+    @Override
+    public void onStatus(String text, boolean connected) {
+        ui.post(() -> {
+            status.setText(text);
+            status.setVisibility(connected ? View.GONE : View.VISIBLE);
+            if (!connected) cursor.setPos(0, 0, false);
+        });
+    }
+
+    @Override public void onVideoSize(int w, int h) { ui.post(() -> cursor.setVideoSize(w, h)); }
+    @Override public void onCursorPos(int x, int y, boolean vis) { ui.post(() -> cursor.setPos(x, y, vis)); }
+    @Override public void onCursorShape(int w, int h, int hx, int hy, int[] argb) {
+        ui.post(() -> cursor.setShape(w, h, hx, hy, argb));
+    }
+
+    // ------------------------------------------------------------------ input
+
+    private void onMotion(View v, MotionEvent ev) {
+        StreamClient c = client;
+        if (c == null || !c.isConnected()) return;
+        int tool = ev.getToolType(ev.getActionIndex());
+        if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) {
+            onPen(v, ev);
+        } else if (tool == MotionEvent.TOOL_TYPE_FINGER) {
+            onTouch(v, ev);
+        }
+    }
+
+    private void onPen(View v, MotionEvent ev) {
+        int action;
+        switch (ev.getActionMasked()) {
+            case MotionEvent.ACTION_HOVER_ENTER:
+            case MotionEvent.ACTION_HOVER_MOVE:
+                action = PEN_HOVER;
+                break;
+            case MotionEvent.ACTION_HOVER_EXIT:
+                ui.removeCallbacks(penLeave);
+                ui.postDelayed(penLeave, LEAVE_DELAY_MS);
+                return;
+            case MotionEvent.ACTION_DOWN:
+                action = PEN_DOWN;
+                break;
+            case MotionEvent.ACTION_MOVE:
+                action = PEN_MOVE;
+                break;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                action = PEN_UP;
+                break;
+            default:
+                return;
+        }
+        ui.removeCallbacks(penLeave);
+        if (!penInRange) {
+            penInRange = true;
+            liftAllTouches(); // pen arrived: drop any palm contacts
+        }
+
+        int buttons = 0;
+        if ((ev.getButtonState() & MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) buttons |= PB_BARREL;
+        if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER) buttons |= PB_ERASER;
+
+        float w = v.getWidth(), h = v.getHeight();
+        int hist = (action == PEN_HOVER || action == PEN_MOVE) ? ev.getHistorySize() : 0;
+        ByteBuffer b = ByteBuffer.allocate((hist + 1) * (5 + PEN_MSG_LEN)).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < hist; i++) {
+            putPen(b, action, buttons,
+                    ev.getHistoricalX(0, i) / w, ev.getHistoricalY(0, i) / h,
+                    ev.getHistoricalPressure(0, i),
+                    ev.getHistoricalAxisValue(MotionEvent.AXIS_TILT, 0, i),
+                    ev.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, 0, i),
+                    ev.getHistoricalEventTimeNanos(i));
+        }
+        lastPenX = ev.getX(0) / w;
+        lastPenY = ev.getY(0) / h;
+        putPen(b, action, buttons, lastPenX, lastPenY,
+                action == PEN_UP ? 0f : ev.getPressure(0),
+                ev.getAxisValue(MotionEvent.AXIS_TILT, 0),
+                ev.getAxisValue(MotionEvent.AXIS_ORIENTATION, 0),
+                ev.getEventTimeNanos());
+        client.send(b.array());
+    }
+
+    private void sendSinglePen(int action, int buttons, float x, float y, float p, float tilt, float orient,
+                               float unused, long tNs) {
+        StreamClient c = client;
+        if (c == null) return;
+        ByteBuffer b = ByteBuffer.allocate(5 + PEN_MSG_LEN).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        putPen(b, action, buttons, x, y, p, tilt, orient, tNs);
+        c.send(b.array());
+    }
+
+    /**
+     * Android gives tilt as the angle from the screen normal plus an orientation (direction the pen
+     * leans, 0 = toward the top of the screen, +pi/2 = right). Windows wants separate X/Y tilt angles.
+     */
+    private static void putPen(ByteBuffer b, int action, int buttons, float x, float y, float pressure,
+                               float tilt, float orient, long tNs) {
+        double t = Math.tan(Math.min(Math.abs(tilt), 1.53));
+        float tx = (float) Math.toDegrees(Math.atan(Math.sin(orient) * t));
+        float ty = (float) Math.toDegrees(Math.atan(-Math.cos(orient) * t));
+        b.put((byte) StreamClient.C_PEN).putInt(PEN_MSG_LEN);
+        b.put((byte) action).put((byte) buttons);
+        b.putFloat(clamp01(x)).putFloat(clamp01(y)).putFloat(clamp01(pressure));
+        b.putFloat(tx).putFloat(ty).putFloat((float) Math.toDegrees(orient));
+        b.putLong(tNs);
+    }
+
+    private void onTouch(View v, MotionEvent ev) {
+        int am = ev.getActionMasked();
+        boolean palmWindow = penInRange || SystemClock.uptimeMillis() - penLeftAt < PALM_REJECT_MS;
+        if (palmWindow && activeTouches.size() == 0) return;
+
+        float w = v.getWidth(), h = v.getHeight();
+        int ai = ev.getActionIndex();
+        int n = ev.getPointerCount();
+        ByteBuffer b = ByteBuffer.allocate(5 + 1 + n * 13).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        b.put((byte) StreamClient.C_TOUCH).putInt(1 + n * 13);
+        int countPos = b.position();
+        b.put((byte) 0);
+        int count = 0;
+        for (int i = 0; i < n; i++) {
+            if (ev.getToolType(i) != MotionEvent.TOOL_TYPE_FINGER) continue;
+            int id = ev.getPointerId(i);
+            int state = T_MOVE;
+            if ((am == MotionEvent.ACTION_DOWN || am == MotionEvent.ACTION_POINTER_DOWN) && i == ai) state = T_DOWN;
+            if ((am == MotionEvent.ACTION_UP || am == MotionEvent.ACTION_POINTER_UP) && i == ai) state = T_UP;
+            if (am == MotionEvent.ACTION_CANCEL) state = T_UP;
+            if (state != T_DOWN && activeTouches.get(id) == null) continue; // not tracked (e.g. rejected)
+            if (state == T_DOWN && palmWindow) continue;
+            float x = clamp01(ev.getX(i) / w), y = clamp01(ev.getY(i) / h);
+            if (state == T_UP) activeTouches.remove(id); else activeTouches.put(id, new float[]{x, y});
+            b.putInt(id).put((byte) state).putFloat(x).putFloat(y);
+            count++;
+        }
+        if (count == 0) return;
+        b.put(countPos, (byte) count);
+        sendTouchBuffer(b, count);
+    }
+
+    private void liftAllTouches() {
+        int n = activeTouches.size();
+        if (n == 0) return;
+        ByteBuffer b = ByteBuffer.allocate(5 + 1 + n * 13).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        b.put((byte) StreamClient.C_TOUCH).putInt(1 + n * 13).put((byte) n);
+        for (int i = 0; i < n; i++) {
+            float[] p = activeTouches.valueAt(i);
+            b.putInt(activeTouches.keyAt(i)).put((byte) T_UP).putFloat(p[0]).putFloat(p[1]);
+        }
+        activeTouches.clear();
+        sendTouchBuffer(b, n);
+    }
+
+    private void sendTouchBuffer(ByteBuffer b, int count) {
+        int payload = 1 + count * 13;
+        b.putInt(1, payload);
+        byte[] out = new byte[5 + payload];
+        System.arraycopy(b.array(), 0, out, 0, out.length);
+        StreamClient c = client;
+        if (c != null) c.send(out);
+    }
+
+    private static float clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+}

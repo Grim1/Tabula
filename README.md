@@ -1,0 +1,144 @@
+# Tablet Display
+
+Use an Android tablet (built for a Galaxy Tab S8+ with S Pen) as an extra PC screen **and** a pressure-sensitive
+pen tablet over USB. Every part is our own code. The only outside pieces are Windows' and Android's built-in
+APIs and `adb`.
+
+```
+ Windows PC (host/)                                              Tablet (android/)
+ ┌──────────────────────────────────────────────┐   USB / adb   ┌────────────────────────────────┐
+ │ Desktop Duplication ─► D3D11 video processor │   reverse     │ MediaCodec (HW decode) ─►      │
+ │ (BGRA, GPU)            (BGRA→NV12, scaling)  │   TCP 47800   │ SurfaceView (120 Hz)           │
+ │        └──────► NVENC via Media Foundation ──┼──────────────►│ + cursor overlay               │
+ │                 (H.264/HEVC, low-latency CBR)│               │                                │
+ │ InjectSyntheticPointerInput (PT_PEN/TOUCH) ◄─┼───────────────┤ S Pen + touch MotionEvents     │
+ │ pressure, tilt, barrel, eraser, multitouch   │               │ (unbuffered, full sample rate) │
+ └──────────────────────────────────────────────┘               └────────────────────────────────┘
+```
+
+Everything stays on the GPU from capture to encoder: no CPU copies of frames.
+The wire protocol is documented in [PROTOCOL.md](PROTOCOL.md).
+
+## Status (2026-11-30)
+
+| Piece | State |
+|---|---|
+| Android client: connect, HW decode H.264/HEVC, fullscreen, 120 Hz | ✅ tested on the Tab S8+ |
+| Host: capture → NV12 → NVENC (RTX 5070 Ti) → USB | ✅ tested, about 3–5 ms network RTT over adb |
+| Pen → Windows Ink (hover, contact, pressure 0–1024, tilt, lift, leave) | ✅ verified end to end with simulated S Pen events |
+| Touch → Windows multitouch, palm rejection while pen is near | ⚠️ implemented, not tested yet |
+| Mouse cursor drawn on tablet | ✅ implemented (sent as shape + position) |
+| **Virtual monitor driver** (true extended screen, 2800×1752 @ 120 Hz) | ✅ installed and working; the host plugs it in per session |
+| Real S Pen by hand on the extended screen | ✅ works (tilt direction and side button not checked in detail yet) |
+
+## Build
+
+**Android** (JDK from Android Studio, Gradle and AGP are already in the local cache):
+
+```powershell
+cd android
+$env:JAVA_HOME = "C:\Program Files\Android\Android Studio1\jbr"
+.\gradlew assembleDebug --offline
+adb install -r app\build\outputs\apk\debug\app-debug.apk
+```
+
+**Windows host** (VS 2019 Build Tools, which include CMake and Ninja):
+
+```powershell
+host\build.bat
+```
+
+## Run
+
+Plug in the tablet, then:
+
+```powershell
+host\build\tabletdisplay.exe --list
+```
+
+```powershell
+host\build\tabletdisplay.exe --display 1
+```
+
+The host sets up `adb reverse`, launches the app on the tablet, and reconnects automatically after unplugging
+or when the tablet screen turns off.
+
+Options: `--display N`, `--size WxH` (encode resolution), `--hevc`, `--bitrate KBPS` (default 40000),
+`--fps N`, `--no-adb`.
+Diagnostics: `--pen-test` and `--pen-monitor SECONDS` open a window covering all monitors and log the pen
+events Windows delivers. Injected input can only land in that window. Set `TD_DEBUG=1` to log every
+incoming pen sample.
+
+## Virtual monitor driver (`driver/`)
+
+Our own Indirect Display (IddCx 1.4) **user-mode** driver. While the host has a tablet session open, Windows sees
+an extra monitor at the tablet's native mode (2800×1752 @ 120 Hz, plus 60 Hz and smaller same-aspect modes).
+When the session ends, or the host exits or crashes, the monitor is unplugged again, so no ghost monitor is left
+behind. The host captures it like any other monitor.
+
+It's signed with **our own self-signed certificate**, so **Secure Boot stays on** and test-signing mode isn't
+needed. That works because the driver runs in user mode.
+
+### Install (once, needs admin)
+
+```powershell
+pwsh -File driver\install.ps1
+```
+
+It asks for UAC, trusts the certificate on this PC (Trusted Root + Trusted Publishers), creates the device
+*Tablet Display Virtual Monitor* (under Display adapters) and installs the driver. To remove everything:
+
+```powershell
+pwsh -File driver\uninstall.ps1 -RemoveCertificate
+```
+
+### Rebuild
+
+```powershell
+driver\build.bat
+```
+
+This compiles the driver and `tdsetup.exe`, generates the catalog and signs everything. It needs the WDK
+headers and libraries: Microsoft's NuGet packages `Microsoft.Windows.WDK.x64`, `Microsoft.Windows.SDK.CPP` and
+`Microsoft.Windows.SDK.CPP.x64` (10.0.26100.6584), extracted to `%LOCALAPPDATA%\tabletdisplay-wdk`. No WDK
+installer or Visual Studio 2022 is needed.
+
+### The signing key: back it up
+
+The private key is in your user certificate store (`certmgr.msc` → Personal → *Tablet Display Driver Signing*,
+thumbprint `7D7B1F65…`). Anyone holding it can sign software this PC will trust, so back it up and keep it
+private:
+
+```powershell
+pwsh -File driver\backup-key.ps1
+```
+
+It asks for a password and saves `TabletDisplaySigning.pfx` on your Desktop (or pass `-Path E:\somewhere.pfx`).
+
+For extra safety, delete it from the store afterwards (`Remove-Item $c.PSPath`) and re-import the .pfx only when
+you rebuild the driver.
+
+## Things found along the way
+
+* Synthetic pointer coordinates are relative to the **virtual-screen origin**, not desktop coordinates.
+  With a monitor to the left of the primary one, the plain mapping is shifted (handled in `inject.cpp`).
+* IddCx: `IDDCX_ADAPTER_CAPS::MaxDisplayPipelineRate` must be at least the `RequiredBandwidth` of the
+  modes. Left at 0, Windows rejects every mode (`SetDisplayConfig` error 31). On top of that, it switches
+  off another monitor while the unusable one is attached.
+* The first time a new set of monitors appears, Windows may not choose "Extend". The host requests it
+  (`SDC_TOPOLOGY_EXTEND`) and Windows remembers it from then on. Arrange the monitors once in Display settings.
+* `host\tools\vmtest.exe W H HZ` plugs the virtual monitor, checks with Windows whether it can be enabled
+  (without changing anything), and prints the driver's internal log (`IOCTL_TD_GETLOG`).
+* Pen hover does not move `GetCursorPos` over apps that handle `WM_POINTER` themselves, such as Chromium or
+  Discord, so the cursor position can't be used to check pen injection. Use `--pen-monitor`.
+
+## Optimization ideas (later)
+
+* Measure glass-to-glass latency (timestamps are already in the protocol: `ptsUs`, pen `eventTimeNs`, ping/pong).
+* Replace Media Foundation with the NVENC SDK directly (finer control: intra refresh, no IDR spikes,
+  slice output, lower queueing).
+* Encode only dirty rectangles / lower the bitrate when idle. Raise the bitrate for 2800×1752 @ 120.
+* Read the pen directly from `/dev/input/event8` (rooted) to skip Android's input pipeline. This is
+  probably a small gain; measure first.
+* AOA (Android Open Accessory) or raw USB bulk transfer instead of adb to remove adb's overhead.
+* Predict pen position on the tablet and draw a local "ink preview" to hide round-trip latency.

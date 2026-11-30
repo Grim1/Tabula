@@ -1,0 +1,70 @@
+;
+; TabletDisplayDriver.inf - virtual monitor (Indirect Display, UMDF) for the Tablet Display host.
+;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGuid   = {4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider    = %ManufacturerName%
+CatalogFile = TabletDisplayDriver.cat
+DriverVer   = 01/01/2026,1.0.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceName% = TabletDisplay_Install, Root\TabletDisplay
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+TabletDisplayDriver.dll = 1
+
+[DestinationDirs]
+UMDriverCopy = 13
+
+[UMDriverCopy]
+TabletDisplayDriver.dll
+
+[TabletDisplay_Install.NT]
+CopyFiles = UMDriverCopy
+
+[TabletDisplay_Install.NT.hw]
+AddReg = TabletDisplay_HardwareDeviceSettings
+
+[TabletDisplay_HardwareDeviceSettings]
+HKR,, "UpperFilters", %REG_MULTI_SZ%, "IndirectKmd"
+HKR, "WUDF", "DeviceGroupId", %REG_SZ%, "TabletDisplayGroup"
+; Let the interactive user's host program (not elevated) open the control interface.
+HKR,, Security,, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+
+[TabletDisplay_Install.NT.Services]
+AddService = WUDFRd, 0x000001fa, WUDFRD_ServiceInstall
+
+[WUDFRD_ServiceInstall]
+DisplayName   = %WudfRdDisplayName%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\WUDFRd.sys
+
+[TabletDisplay_Install.NT.Wdf]
+UmdfService = TabletDisplayDriver, TabletDisplayDriver_Install
+UmdfServiceOrder = TabletDisplayDriver
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+
+[TabletDisplayDriver_Install]
+UmdfLibraryVersion = 2.31.0
+ServiceBinary = %13%\TabletDisplayDriver.dll
+UmdfExtensions = IddCx0102
+
+[Strings]
+ManufacturerName  = "Tablet Display"
+DiskName          = "Tablet Display Driver Disk"
+DeviceName        = "Tablet Display Virtual Monitor"
+WudfRdDisplayName = "Windows Driver Foundation - User-mode Driver Framework Reflector"
+REG_MULTI_SZ      = 0x00010000
+REG_SZ            = 0x00000000

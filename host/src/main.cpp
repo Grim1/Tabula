@@ -1,0 +1,564 @@
+// tabletdisplay host: streams one Windows monitor to the Android tablet over USB (adb reverse)
+// and injects the tablet's pen / touch input back into Windows.
+#include "common.h"
+
+#include <ws2tcpip.h>
+#include <dxgi1_2.h>
+#include <d3d11.h>
+#include <d3d11_4.h>
+#include <mfapi.h>
+#include <timeapi.h>
+
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "capture.h"
+#include "encoder.h"
+#include "inject.h"
+#include "protocol.h"
+#include "virtual_monitor.h"
+
+namespace {
+
+struct Options {
+    int display = -1;  // index from --list; -1 = auto
+    int encW = 0, encH = 0;
+    int fps = 0;  // 0 = monitor refresh rate
+    int bitrateKbps = 40000;
+    bool hevc = false;
+    bool adb = true;
+    bool virtualMonitor = true;
+    bool list = false;
+    bool penTest = false;
+    int penMonitor = 0;
+};
+
+struct OutputInfo {
+    ComPtr<IDXGIAdapter1> adapter;
+    ComPtr<IDXGIOutput1> output;
+    DXGI_OUTPUT_DESC desc{};
+    std::wstring adapterName;
+    int hz = 60;
+    bool primary = false;
+};
+
+std::vector<OutputInfo> enumerateOutputs() {
+    std::vector<OutputInfo> res;
+    ComPtr<IDXGIFactory1> f;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return res;
+    ComPtr<IDXGIAdapter1> a;
+    for (UINT ai = 0; f->EnumAdapters1(ai, &a) != DXGI_ERROR_NOT_FOUND; ai++, a.Reset()) {
+        DXGI_ADAPTER_DESC1 ad;
+        a->GetDesc1(&ad);
+        ComPtr<IDXGIOutput> o;
+        for (UINT oi = 0; a->EnumOutputs(oi, &o) != DXGI_ERROR_NOT_FOUND; oi++, o.Reset()) {
+            OutputInfo info;
+            info.adapter = a;
+            if (FAILED(o.As(&info.output))) continue;
+            o->GetDesc(&info.desc);
+            if (!info.desc.AttachedToDesktop) continue;
+            info.adapterName = ad.Description;
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(info.desc.DeviceName, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
+                info.hz = (int)dm.dmDisplayFrequency;
+            info.primary = info.desc.DesktopCoordinates.left == 0 && info.desc.DesktopCoordinates.top == 0;
+            res.push_back(info);
+        }
+    }
+    return res;
+}
+
+void printOutputs(const std::vector<OutputInfo>& outs) {
+    for (size_t i = 0; i < outs.size(); i++) {
+        const RECT& r = outs[i].desc.DesktopCoordinates;
+        LOG("  [%zu] %ls  %ldx%ld @ %dHz  at (%ld,%ld)%s  on %ls", i, outs[i].desc.DeviceName, r.right - r.left,
+            r.bottom - r.top, outs[i].hz, r.left, r.top, outs[i].primary ? "  [primary]" : "",
+            outs[i].adapterName.c_str());
+    }
+}
+
+// Auto-pick: a monitor whose resolution equals the tablet's, else the smallest non-primary one.
+int pickOutput(const std::vector<OutputInfo>& outs, const proto::Hello& h) {
+    for (size_t i = 0; i < outs.size(); i++) {
+        const RECT& r = outs[i].desc.DesktopCoordinates;
+        if ((uint32_t)(r.right - r.left) == h.screenW && (uint32_t)(r.bottom - r.top) == h.screenH) return (int)i;
+    }
+    int best = -1;
+    long bestArea = 0;
+    for (size_t i = 0; i < outs.size(); i++) {
+        if (outs[i].primary) continue;
+        const RECT& r = outs[i].desc.DesktopCoordinates;
+        long area = (r.right - r.left) * (r.bottom - r.top);
+        if (best < 0 || area < bestArea) best = (int)i, bestArea = area;
+    }
+    return best >= 0 ? best : 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+
+class Connection {
+public:
+    explicit Connection(SOCKET s) : s_(s) {}
+    ~Connection() { closesocket(s_); }
+
+    bool send(uint8_t type, const void* a, uint32_t na, const void* b = nullptr, uint32_t nb = 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (dead_) return false;
+        uint8_t hdr[5];
+        hdr[0] = type;
+        uint32_t len = na + nb;
+        std::memcpy(hdr + 1, &len, 4);
+        WSABUF bufs[3] = {{5, (CHAR*)hdr}, {na, (CHAR*)a}, {nb, (CHAR*)b}};
+        DWORD sent = 0;
+        if (WSASend(s_, bufs, nb ? 3 : 2, &sent, 0, nullptr, nullptr) != 0 || sent != 5 + len) {
+            dead_ = true;
+            return false;
+        }
+        return true;
+    }
+
+    bool recvAll(void* p, size_t n) {
+        char* c = (char*)p;
+        while (n) {
+            int r = recv(s_, c, (int)std::min<size_t>(n, 1 << 20), 0);
+            if (r <= 0) return false;
+            c += r;
+            n -= r;
+        }
+        return true;
+    }
+
+    // Read one message. Returns false on disconnect.
+    bool recvMsg(uint8_t& type, std::vector<uint8_t>& payload) {
+        uint8_t hdr[5];
+        if (!recvAll(hdr, 5)) return false;
+        type = hdr[0];
+        uint32_t len;
+        std::memcpy(&len, hdr + 1, 4);
+        if (len > (1u << 20)) return false;
+        payload.resize(len);
+        return len == 0 || recvAll(payload.data(), len);
+    }
+
+    void shutdownSocket() { shutdown(s_, SD_BOTH); }
+
+private:
+    SOCKET s_;
+    std::mutex mu_;
+    bool dead_ = false;
+};
+
+void runSession(SOCKET sock, const Options& opt) {
+    Connection conn(sock);
+
+    uint8_t type;
+    std::vector<uint8_t> payload;
+    if (!conn.recvMsg(type, payload) || type != proto::C_HELLO || payload.size() < sizeof(proto::Hello)) {
+        LOG("client did not send HELLO");
+        return;
+    }
+    proto::Hello hello;
+    std::memcpy(&hello, payload.data(), sizeof(hello));
+    LOG("tablet connected: %ux%u @ %uHz (protocol v%u)", hello.screenW, hello.screenH, hello.refreshHz, hello.version);
+
+    // Plug in our virtual monitor at the tablet's native mode and wait for Windows to bring it up.
+    VirtualMonitor vmon;
+    auto outs = enumerateOutputs();
+    int idx = -1;
+    if (opt.display < 0 && opt.virtualMonitor && vmon.plug(hello.screenW, hello.screenH, hello.refreshHz)) {
+        for (int i = 0; i < 80 && idx < 0; i++) {
+            outs = enumerateOutputs();
+            for (size_t k = 0; k < outs.size(); k++) {
+                const RECT& r = outs[k].desc.DesktopCoordinates;
+                if ((uint32_t)(r.right - r.left) == hello.screenW && (uint32_t)(r.bottom - r.top) == hello.screenH)
+                    idx = (int)k;
+            }
+            // Windows picks its own layout for a monitor set it hasn't seen before (often "Duplicate").
+            // After 2 s, ask for "Extend" (same as Win+P -> Extend); Windows remembers it afterwards.
+            if (idx < 0 && i == 20) {
+                LONG r = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+                LOG("virtual monitor not in the desktop yet; switching Windows to 'Extend' (result %ld)", r);
+            }
+            if (idx < 0) Sleep(100);
+        }
+        if (idx < 0) {
+            LOG("virtual monitor did not show up as %ux%u; unplugging it again", hello.screenW, hello.screenH);
+            vmon.close();
+            Sleep(1500);
+            outs = enumerateOutputs();
+        }
+    }
+    if (outs.empty()) {
+        LOG("no monitors found");
+        return;
+    }
+    if (idx < 0) idx = opt.display >= 0 ? opt.display : pickOutput(outs, hello);
+    if (idx >= (int)outs.size()) idx = 0;
+    const OutputInfo& out = outs[idx];
+    const RECT& mr = out.desc.DesktopCoordinates;
+    LOG("streaming monitor [%d] %ls (%ldx%ld @ %dHz)", idx, out.desc.DeviceName, mr.right - mr.left,
+        mr.bottom - mr.top, out.hz);
+
+    // ---- D3D11 device on the GPU that owns that monitor
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    D3D_FEATURE_LEVEL fl;
+    HRESULT hr = D3D11CreateDevice(out.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0,
+                                   D3D11_SDK_VERSION, &dev, &fl, &ctx);
+    if (FAILED(hr)) {
+        LOG("D3D11CreateDevice failed: 0x%08lX", hr);
+        return;
+    }
+    ComPtr<ID3D10Multithread> mt;
+    if (SUCCEEDED(ctx.As(&mt))) mt->SetMultithreadProtected(TRUE);  // the encoder MFT uses it from its own threads
+
+    DesktopCapture cap;
+    if (!cap.init(dev.Get(), out.output.Get())) return;
+
+    int encW = opt.encW ? opt.encW : cap.width();
+    int encH = opt.encH ? opt.encH : cap.height();
+    encW &= ~1;
+    encH &= ~1;
+
+    NV12Converter conv;
+    if (!conv.init(dev.Get(), cap.width(), cap.height(), encW, encH)) return;
+
+    EncoderConfig ec;
+    ec.width = encW;
+    ec.height = encH;
+    ec.fps = opt.fps ? opt.fps : out.hz;
+    ec.bitrateKbps = opt.bitrateKbps;
+    ec.hevc = opt.hevc;
+    HwEncoder enc;
+    if (!enc.init(dev.Get(), ec)) return;
+    LOG("encoding %dx%d %s @ %d fps, %d kbps", encW, encH, ec.hevc ? "HEVC" : "H.264", ec.fps, ec.bitrateKbps);
+
+    InputInjector inj;
+    inj.init(mr, out.desc.DeviceName);
+
+    uint32_t cfg[3] = {(uint32_t)encW, (uint32_t)encH, ec.hevc ? proto::CODEC_HEVC : proto::CODEC_H264};
+    conn.send(proto::H_CONFIG, cfg, sizeof(cfg));
+
+    std::atomic<bool> running{true};
+    std::atomic<bool> keyRequest{true};
+    std::atomic<uint32_t> penMsgs{0}, touchMsgs{0};
+
+    // ---- receive thread: input injection, keyframe requests, ping
+    static const bool debugInput = std::getenv("TD_DEBUG") != nullptr;
+    std::thread reader([&] {
+        uint8_t t;
+        std::vector<uint8_t> p;
+        while (running && conn.recvMsg(t, p)) {
+            switch (t) {
+                case proto::C_PEN:
+                    for (size_t off = 0; off + sizeof(proto::PenMsg) <= p.size(); off += sizeof(proto::PenMsg)) {
+                        proto::PenMsg m;
+                        std::memcpy(&m, p.data() + off, sizeof(m));
+                        if (debugInput)
+                            LOG("pen a=%u b=%u %.3f,%.3f p=%.2f tilt %.0f,%.0f", m.action, m.buttons, m.x, m.y,
+                                m.pressure, m.tiltX, m.tiltY);
+                        inj.pen(m);
+                        penMsgs++;
+                    }
+                    break;
+                case proto::C_TOUCH:
+                    if (!p.empty()) {
+                        size_t n = std::min<size_t>(p[0], (p.size() - 1) / sizeof(proto::TouchPt));
+                        std::vector<proto::TouchPt> pts(n);
+                        if (n) std::memcpy(pts.data(), p.data() + 1, n * sizeof(proto::TouchPt));
+                        inj.touch(pts.data(), n);
+                        touchMsgs++;
+                    }
+                    break;
+                case proto::C_KEYFRAME:
+                    keyRequest = true;
+                    break;
+                case proto::C_PING:
+                    conn.send(proto::H_PONG, p.data(), (uint32_t)p.size());
+                    break;
+                default:
+                    break;
+            }
+        }
+        inj.releaseAll();
+        running = false;
+    });
+
+    // ---- capture / encode loop
+    uint64_t bytesOut = 0, framesOut = 0;
+    int64_t statT = nowUs();
+    auto onOutput = [&](const uint8_t* data, size_t size, bool key, int64_t ptsUs) {
+#pragma pack(push, 1)
+        struct { uint8_t flags; int64_t pts; } vh{(uint8_t)(key ? proto::VF_KEY : 0), ptsUs};
+#pragma pack(pop)
+        if (!conn.send(proto::H_VIDEO, &vh, sizeof(vh), data, (uint32_t)size)) running = false;
+        bytesOut += size;
+        framesOut++;
+    };
+
+    const int64_t t0 = nowUs();
+    ID3D11Texture2D* lastSurface = nullptr;
+    int64_t lastImageUs = 0;
+    int refines = 0;
+
+    while (running) {
+        // Block on the encoder only while it is busy; otherwise just collect finished output.
+        if (!enc.pump(!enc.wantsInput(), onOutput)) break;
+        if (!enc.wantsInput()) continue;
+
+        bool image = false;
+        CursorUpdate cu;
+        hr = cap.acquire(16, image, cu);
+        if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
+            LOG("desktop duplication lost, re-creating");
+            int w = cap.width(), h = cap.height();
+            if (!cap.reinit() || cap.width() != w || cap.height() != h) {
+                LOG("monitor mode changed; ending session so the tablet reconnects with the new size");
+                break;
+            }
+            keyRequest = true;
+            continue;
+        }
+        if (FAILED(hr) && hr != DXGI_ERROR_WAIT_TIMEOUT) {
+            LOG("AcquireNextFrame failed: 0x%08lX", hr);
+            break;
+        }
+
+        if (cu.shapeChanged) {
+            std::vector<uint8_t> msg(16 + cu.argb.size() * 4);
+            int32_t hdr[4] = {cu.w, cu.h, cu.hotX, cu.hotY};
+            std::memcpy(msg.data(), hdr, 16);
+            std::memcpy(msg.data() + 16, cu.argb.data(), cu.argb.size() * 4);
+            conn.send(proto::H_CURSOR_SHAPE, msg.data(), (uint32_t)msg.size());
+        }
+        if (cu.posChanged) {
+#pragma pack(push, 1)
+            struct { int32_t x, y; uint8_t vis; } cp;
+#pragma pack(pop)
+            // Cursor position is in monitor pixels; convert to video pixels.
+            cp.x = (int32_t)((int64_t)cu.x * encW / cap.width());
+            cp.y = (int32_t)((int64_t)cu.y * encH / cap.height());
+            cp.vis = cu.visible ? 1 : 0;
+            conn.send(proto::H_CURSOR_POS, &cp, sizeof(cp));
+        }
+
+        const int64_t now = nowUs();
+        if (image) {
+            ID3D11Texture2D* surf = enc.nextSurface();
+            if (!conv.convert(cap.frame(), surf)) break;
+            if (!enc.encode(surf, now - t0, keyRequest.exchange(false))) break;
+            lastSurface = surf;
+            lastImageUs = now;
+            refines = 0;
+        } else if (lastSurface && (keyRequest || (refines < 3 && now - lastImageUs > 100000LL * (refines + 1)))) {
+            // Screen is static: re-encode the last frame a few times so CBR can sharpen it,
+            // or answer a keyframe request.
+            if (!enc.encode(lastSurface, now - t0, keyRequest.exchange(false))) break;
+            refines++;
+        }
+
+        if (now - statT > 5000000) {
+            double s = (now - statT) / 1e6;
+            LOG("  %.1f fps, %.1f Mbit/s, pen %u, touch %u", framesOut / s, bytesOut * 8 / s / 1e6,
+                penMsgs.exchange(0), touchMsgs.exchange(0));
+            framesOut = bytesOut = 0;
+            statT = now;
+        }
+    }
+
+    running = false;
+    conn.shutdownSocket();
+    reader.join();
+    LOG("session ended");
+}
+
+void runAdbSetup(bool launchApp) {
+    char cmd[128];
+    std::snprintf(cmd, sizeof(cmd), "adb reverse tcp:%u tcp:%u >nul 2>&1", proto::kPort, proto::kPort);
+    system(cmd);
+    if (launchApp) system("adb shell am start -n com.tabletdisplay/.MainActivity >nul 2>&1");
+}
+
+void usage() {
+    LOG("usage: tabletdisplay [options]\n"
+        "  --list            list monitors and exit\n"
+        "  --display N       stream monitor N from --list (default: auto)\n"
+        "  --size WxH        encode resolution (default: monitor resolution)\n"
+        "  --fps N           encoder frame rate hint (default: monitor refresh rate)\n"
+        "  --bitrate KBPS    target bitrate in kbit/s (default 40000)\n"
+        "  --hevc            use HEVC instead of H.264\n"
+        "  --no-adb          don't run 'adb reverse' / launch the app\n"
+        "  --no-virtual      don't create the virtual monitor (stream an existing one)");
+}
+
+
+// ---- --pen-test: opens a window covering the chosen monitor, injects a pen stroke into it and logs
+// the WM_POINTER messages Windows delivers (input only ever lands in our own window).
+LRESULT CALLBACK penTestProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg >= WM_POINTERUPDATE && msg <= WM_POINTERLEAVE || msg == WM_POINTERENTER) {
+        UINT32 id = GET_POINTERID_WPARAM(wp);
+        POINTER_INPUT_TYPE t = PT_POINTER;
+        GetPointerType(id, &t);
+        POINTER_PEN_INFO pi{};
+        if (t == PT_PEN && GetPointerPenInfo(id, &pi))
+            LOG("  msg 0x%04x pen id %u at %ld,%ld pressure %u tilt %d,%d flags 0x%lx", msg, id,
+                pi.pointerInfo.ptPixelLocation.x, pi.pointerInfo.ptPixelLocation.y, pi.pressure, pi.tiltX, pi.tiltY,
+                (unsigned long)pi.pointerInfo.pointerFlags);
+        else
+            LOG("  msg 0x%04x pointer id %u type %d", msg, id, (int)t);
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+void pumpFor(int ms) {
+    int64_t end = nowUs() + ms * 1000LL;
+    while (nowUs() < end) {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        Sleep(1);
+    }
+}
+
+HWND createCatchAllWindow() {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = penTestProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"td_pen_test";
+    wc.hbrBackground = (HBRUSH)GetStockObject(GRAY_BRUSH);
+    RegisterClassW(&wc);
+    // Cover the whole virtual desktop so injected input can only ever land in this window.
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    HWND w = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"pen test", WS_POPUP | WS_VISIBLE, vx, vy, vw, vh,
+                             nullptr, nullptr, wc.hInstance, nullptr);
+    SetForegroundWindow(w);
+    return w;
+}
+
+// --pen-monitor N: just log pointer messages for N seconds (run a real session alongside).
+int runPenMonitor(int seconds) {
+    HWND w = createCatchAllWindow();
+    pumpFor(seconds * 1000);
+    DestroyWindow(w);
+    return 0;
+}
+
+int runPenTest(int display) {
+    auto outs = enumerateOutputs();
+    const RECT r = outs[display >= 0 && display < (int)outs.size() ? display : 0].desc.DesktopCoordinates;
+    HWND w = createCatchAllWindow();
+    pumpFor(300);
+
+    InputInjector inj;
+    if (!inj.init(r)) return 1;
+    auto send = [&](uint8_t action, float x, float y, float p) {
+        proto::PenMsg m{};
+        m.action = action;
+        m.x = x;
+        m.y = y;
+        m.pressure = p;
+        m.tiltX = 20;
+        m.tiltY = -10;
+        LOG("inject action %d at %.2f,%.2f p=%.2f", action, x, y, p);
+        inj.pen(m);
+        pumpFor(40);
+        POINT c;
+        GetCursorPos(&c);
+        LOG("    cursor now %ld,%ld", c.x, c.y);
+    };
+    send(proto::PEN_HOVER, 0.4f, 0.5f, 0);
+    send(proto::PEN_HOVER, 0.45f, 0.5f, 0);
+    send(proto::PEN_DOWN, 0.5f, 0.5f, 0.3f);
+    send(proto::PEN_MOVE, 0.55f, 0.5f, 0.6f);
+    send(proto::PEN_MOVE, 0.6f, 0.5f, 0.9f);
+    send(proto::PEN_UP, 0.6f, 0.5f, 0);
+    send(proto::PEN_HOVER, 0.62f, 0.5f, 0);
+    send(proto::PEN_LEAVE, 0.62f, 0.5f, 0);
+    pumpFor(200);
+    DestroyWindow(w);
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Options opt;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
+        if (a == "--list") opt.list = true;
+        else if (a == "--display") opt.display = std::atoi(next());
+        else if (a == "--size") std::sscanf(next(), "%dx%d", &opt.encW, &opt.encH);
+        else if (a == "--fps") opt.fps = std::atoi(next());
+        else if (a == "--bitrate") opt.bitrateKbps = std::atoi(next());
+        else if (a == "--hevc") opt.hevc = true;
+        else if (a == "--no-adb") opt.adb = false;
+        else if (a == "--no-virtual") opt.virtualMonitor = false;
+        else if (a == "--pen-test") opt.penTest = true;
+        else if (a == "--pen-monitor") opt.penMonitor = std::atoi(next());
+        else {
+            usage();
+            return a == "--help" || a == "-h" ? 0 : 1;
+        }
+    }
+
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    LOG("monitors:");
+    printOutputs(enumerateOutputs());
+    if (opt.list) return 0;
+    if (opt.penTest) return runPenTest(opt.display);
+    if (opt.penMonitor) return runPenMonitor(opt.penMonitor);
+
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    timeBeginPeriod(1);
+
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    BOOL yes = TRUE;
+    setsockopt(ls, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(proto::kPort);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(ls, (sockaddr*)&addr, sizeof(addr)) != 0 || listen(ls, 1) != 0) {
+        LOG("cannot listen on 127.0.0.1:%u (already running?)", proto::kPort);
+        return 1;
+    }
+
+    if (opt.adb) runAdbSetup(true);
+    LOG("waiting for the tablet on port %u ...", proto::kPort);
+
+    int64_t lastAdb = nowUs();
+    for (;;) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(ls, &fds);
+        timeval tv{1, 0};
+        if (select(0, &fds, nullptr, nullptr, &tv) <= 0) {
+            // Re-apply the port reverse now and then: it is lost whenever the USB cable is replugged.
+            if (opt.adb && nowUs() - lastAdb > 3000000) {
+                runAdbSetup(false);
+                lastAdb = nowUs();
+            }
+            continue;
+        }
+        SOCKET s = accept(ls, nullptr, nullptr);
+        if (s == INVALID_SOCKET) continue;
+        int nd = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nd, sizeof(nd));
+        int sb = 4 << 20;
+        setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char*)&sb, sizeof(sb));
+        runSession(s, opt);
+        lastAdb = nowUs();
+    }
+}

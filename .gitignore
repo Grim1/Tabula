@@ -1,0 +1,11 @@
+host/build/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+driver/out/
+host/tools/*.exe
+host/tools/*.obj
+*.pfx

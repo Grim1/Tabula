@@ -111,9 +111,10 @@ std::atomic<UINT> g_activeHz{0};
 
 class SwapChainProcessor {
 public:
-    SwapChainProcessor(IDDCX_SWAPCHAIN swapChain, LUID renderAdapter, HANDLE newFrameEvent)
-        : swapChain_(swapChain), renderAdapter_(renderAdapter), newFrame_(newFrameEvent) {
+    SwapChainProcessor(IDDCX_MONITOR monitor, IDDCX_SWAPCHAIN swapChain, LUID renderAdapter, HANDLE newFrameEvent)
+        : monitor_(monitor), swapChain_(swapChain), renderAdapter_(renderAdapter), newFrame_(newFrameEvent) {
         terminate_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        cursorEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         thread_ = std::thread([this] { run(); });
     }
 
@@ -121,6 +122,7 @@ public:
         SetEvent(terminate_);
         if (thread_.joinable()) thread_.join();
         CloseHandle(terminate_);
+        CloseHandle(cursorEvent_);
     }
 
 private:
@@ -156,6 +158,7 @@ private:
             tdlog("swapchain: IddCxSwapChainSetDevice failed 0x%08lX", hr);
             return;
         }
+        setupHardwareCursor();
         tdlog("swapchain: running (paced to %u Hz)", g_activeHz.load());
         UINT64 frames = 0;
         LARGE_INTEGER qpcFreq;
@@ -165,13 +168,14 @@ private:
                                                   TIMER_ALL_ACCESS);
         struct TimerGuard { HANDLE h; ~TimerGuard() { if (h) CloseHandle(h); } } timerGuard{paceTimer};
 
-        HANDLE waits[] = {newFrame_, terminate_};
+        HANDLE waits[] = {newFrame_, terminate_, cursorEvent_};
         for (;;) {
             IDARG_OUT_RELEASEANDACQUIREBUFFER buf{};
             hr = IddCxSwapChainReleaseAndAcquireBuffer(swapChain_, &buf);
             if (hr == E_PENDING) {
-                DWORD r = WaitForMultipleObjects(2, waits, FALSE, 16);
+                DWORD r = WaitForMultipleObjects(3, waits, FALSE, 16);
                 if (r == WAIT_OBJECT_0 + 1) return;  // terminate
+                if (r == WAIT_OBJECT_0 + 2) drainCursor();
                 continue;
             }
             if (FAILED(hr)) {  // swap chain abandoned (mode change, monitor gone, ...)
@@ -187,6 +191,7 @@ private:
 
             if (FAILED(IddCxSwapChainFinishedProcessingFrame(swapChain_))) return;
             if (WaitForSingleObject(terminate_, 0) == WAIT_OBJECT_0) return;
+            if (WaitForSingleObject(cursorEvent_, 0) == WAIT_OBJECT_0) drainCursor();
 
             // Pace to the monitor's refresh rate. Windows composes an indirect display as fast as the driver
             // takes frames (200+ fps here), which only wastes GPU time: the host can't send more than the
@@ -203,13 +208,53 @@ private:
                     LARGE_INTEGER due;
                     due.QuadPart = -(waitQpc * 10000000 / qpcFreq.QuadPart);  // relative, 100 ns units
                     SetWaitableTimerEx(paceTimer, &due, 0, nullptr, nullptr, nullptr, 0);
-                    HANDLE w2[] = {paceTimer, terminate_};
-                    if (WaitForMultipleObjects(2, w2, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) return;
+                    HANDLE w2[] = {paceTimer, terminate_, cursorEvent_};
+                    for (;;) {
+                        DWORD r = WaitForMultipleObjects(3, w2, FALSE, INFINITE);
+                        if (r == WAIT_OBJECT_0 + 1) return;
+                        if (r == WAIT_OBJECT_0 + 2) {
+                            drainCursor();
+                            continue;
+                        }
+                        break;  // timer
+                    }
                 }
             }
         }
     }
 
+    // Hardware cursor: Windows then leaves the cursor out of the frames (the host gets its shape and position
+    // from Desktop Duplication and the tablet draws it as an overlay, with much lower latency than video).
+    // We only have to acknowledge cursor updates; the data itself isn't used here.
+    void setupHardwareCursor() {
+        IDARG_IN_SETUP_HWCURSOR in{};
+        in.CursorInfo.Size = sizeof(in.CursorInfo);
+        in.CursorInfo.ColorXorCursorSupport = IDDCX_XOR_CURSOR_SUPPORT_EMULATION;
+        in.CursorInfo.AlphaCursorSupport = TRUE;
+        in.CursorInfo.MaxX = kCursorMax;
+        in.CursorInfo.MaxY = kCursorMax;
+        in.hNewCursorDataAvailable = cursorEvent_;
+        NTSTATUS st = IddCxMonitorSetupHardwareCursor(monitor_, &in);
+        tdlog("hardware cursor setup 0x%08lX", st);
+        if (NT_SUCCESS(st)) cursorBuf_.resize(kCursorMax * kCursorMax * 4);
+    }
+
+    void drainCursor() {
+        if (cursorBuf_.empty()) return;
+        IDARG_IN_QUERY_HWCURSOR in{};
+        in.LastShapeId = lastShapeId_;
+        in.ShapeBufferSizeInBytes = (UINT)cursorBuf_.size();
+        in.pShapeBuffer = cursorBuf_.data();
+        IDARG_OUT_QUERY_HWCURSOR out{};
+        if (NT_SUCCESS(IddCxMonitorQueryHardwareCursor(monitor_, &in, &out)) && out.IsCursorShapeUpdated)
+            lastShapeId_ = out.CursorShapeInfo.ShapeId;
+    }
+
+    static constexpr UINT kCursorMax = 256;
+    IDDCX_MONITOR monitor_;
+    HANDLE cursorEvent_ = nullptr;
+    std::vector<BYTE> cursorBuf_;
+    DWORD lastShapeId_ = 0;
     IDDCX_SWAPCHAIN swapChain_;
     LUID renderAdapter_;
     HANDLE newFrame_;
@@ -434,10 +479,10 @@ NTSTATUS EvtMonitorQueryTargetModes(IDDCX_MONITOR, const IDARG_IN_QUERYTARGETMOD
     return STATUS_SUCCESS;
 }
 
-NTSTATUS EvtMonitorAssignSwapChain(IDDCX_MONITOR, const IDARG_IN_SETSWAPCHAIN* in) {
+NTSTATUS EvtMonitorAssignSwapChain(IDDCX_MONITOR monitor, const IDARG_IN_SETSWAPCHAIN* in) {
     tdlog("assign swapchain (render adapter %08lX:%08lX)", in->RenderAdapterLuid.HighPart,
           in->RenderAdapterLuid.LowPart);
-    auto p = std::make_unique<SwapChainProcessor>(in->hSwapChain, in->RenderAdapterLuid, in->hNextSurfaceAvailable);
+    auto p = std::make_unique<SwapChainProcessor>(monitor, in->hSwapChain, in->RenderAdapterLuid, in->hNextSurfaceAvailable);
     std::unique_ptr<SwapChainProcessor> old;
     {
         std::lock_guard<std::mutex> lk(g.mu);

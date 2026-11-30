@@ -47,7 +47,9 @@ UI: the tablet sends its settings when it connects. Options given on the host's 
 | Ink preview | See below | at once |
 
 Palm rejection is always on (fingers are ignored while the pen is near the screen); Samsung's firmware does
-most of this already. The mouse cursor is always drawn.
+most of this already. The mouse cursor is always drawn. The driver declares a hardware cursor, so Windows
+leaves the cursor out of the video and only the tablet's overlay draws it (position updates take ~3 ms instead of
+a video frame's ~20 ms).
 
 A stream change ends the session, and the PC reconnects within a couple of seconds with the new settings.
 

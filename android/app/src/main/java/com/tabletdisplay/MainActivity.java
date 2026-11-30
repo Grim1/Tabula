@@ -84,7 +84,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
         root.addView(cursor, new FrameLayout.LayoutParams(-1, -1));
 
         ink = new InkPreview(this);
-        ink.setEnabled2(getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_INK, true));
+        ink.setEnabled2(getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_INK, false));
         root.addView(ink, new FrameLayout.LayoutParams(-1, -1));
 
         status = new TextView(this);

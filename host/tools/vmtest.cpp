@@ -46,7 +46,18 @@ static bool query(UINT32 flags, std::vector<DISPLAYCONFIG_PATH_INFO>& p, std::ve
 }
 
 int main(int argc, char** argv) {
-    if (argc < 4) { printf("usage: vmtest W H HZ [apply]\n"); return 1; }
+    if (argc == 2 && !strcmp(argv[1], "log")) {  // print the driver log only (doesn't plug or unplug)
+        std::wstring p = findIf();
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_EXISTING, 0, nullptr);
+        std::vector<char> log(48 * 1024);
+        DWORD r = 0;
+        if (h != INVALID_HANDLE_VALUE &&
+            DeviceIoControl(h, IOCTL_TD_GETLOG, nullptr, 0, log.data(), (DWORD)log.size(), &r, nullptr))
+            printf("%.*s", (int)r, log.data());
+        return 0;
+    }
+    if (argc < 4) { printf("usage: vmtest W H HZ [apply] | vmtest log\n"); return 1; }
     TD_PLUG_ARGS a{(UINT)atoi(argv[1]), (UINT)atoi(argv[2]), (UINT)atoi(argv[3])};
     bool apply = argc > 4 && !strcmp(argv[4], "apply");
     std::wstring path = findIf();

@@ -39,7 +39,8 @@ fades it out as the real ink arrives in the video. Ink then appears immediately 
 round trip (~30–50 ms with a real drawing app). It can't know your app's brush, so it's a generic line. It
 isn't drawn while the side button is held or with the eraser end.
 
-**Volume down** on the tablet toggles it (the PC never sees that key). The setting is remembered.
+Off by default: over the USB link the stream is fast enough that the preview adds little. **Volume down** on
+the tablet toggles it (the PC never sees that key). The setting is remembered.
 
 ## Build
 
@@ -197,6 +198,19 @@ cuts the transfer from about 12 ms to about 4 ms. The adb tunnel also couldn't s
 
 On top of that comes up to one tablet refresh (8 ms) until it's on screen. The decoder's frame-rendered
 callback on this device only echoes timestamps, so that last step isn't measured.
+
+Driver pacing and 60 Hz (NVENC H.264, USB network):
+
+| | present→sent | arrived | decoded avg | decoded p95 |
+|---|---|---|---|---|
+| 120 Hz, driver unpaced | 6.8 | 9.8 | 18.0 | 23.0 |
+| **120 Hz, driver paced** | 6.2 | 9.1 | **17.7** | **22.0** |
+| 60 Hz (`--fps 60`), paced | 6.4 | 12.0 | 20.6 | 25.2 |
+
+The driver holds each frame until the next refresh tick of the active mode. Otherwise Windows composes the
+virtual monitor at 200+ fps that nobody sees. The latency gain is small, the GPU work saved isn't.
+`--fps 60` sets the virtual monitor and the encoder to 60 Hz. It halves the work and data, for weaker PCs, the
+adb tunnel or battery, but costs ~3 ms decoding plus a longer wait for the display refresh.
 
 Pen to ink (`TD_INK_TEST=<s>` opens a minimal drawing window on the tablet screen; strokes simulated with
 `adb shell input stylus swipe`):

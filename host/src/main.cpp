@@ -289,7 +289,7 @@ void runSession(SOCKET sock, const Options& opt) {
     VirtualMonitor vmon;
     auto outs = enumerateOutputs();
     int idx = -1;
-    if (opt.display < 0 && opt.virtualMonitor && vmon.plug(hello.screenW, hello.screenH, hello.refreshHz)) {
+    if (opt.display < 0 && opt.virtualMonitor && vmon.plug(hello.screenW, hello.screenH, opt.fps ? (unsigned)opt.fps : hello.refreshHz)) {
         for (int i = 0; i < 80 && idx < 0; i++) {
             outs = enumerateOutputs();
             for (size_t k = 0; k < outs.size(); k++) {
@@ -620,7 +620,8 @@ void usage() {
         "  --list            list monitors and exit\n"
         "  --display N       stream monitor N from --list (default: auto)\n"
         "  --size WxH        encode resolution (default: monitor resolution)\n"
-        "  --fps N           encoder frame rate hint (default: monitor refresh rate)\n"
+        "  --fps N           refresh rate of the virtual monitor and encoder, e.g. 60 to halve the load\n"
+        "                    (default: the tablet's refresh rate)\n"
         "  --bitrate KBPS    target bitrate in kbit/s (default 40000)\n"
         "  --hevc            use HEVC instead of H.264\n"
         "  --no-adb          don't run 'adb reverse' / launch the app\n"

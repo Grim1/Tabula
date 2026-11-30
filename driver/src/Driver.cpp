@@ -26,6 +26,7 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -103,6 +104,9 @@ std::vector<BYTE> makeEdid() {
     return e;
 }
 
+// Refresh rate of the committed mode (set in EvtAdapterCommitModes); the swap chain is paced to it.
+std::atomic<UINT> g_activeHz{0};
+
 // ----------------------------------------------------------------------------- swap chain consumer
 
 class SwapChainProcessor {
@@ -152,8 +156,14 @@ private:
             tdlog("swapchain: IddCxSwapChainSetDevice failed 0x%08lX", hr);
             return;
         }
-        tdlog("swapchain: running");
+        tdlog("swapchain: running (paced to %u Hz)", g_activeHz.load());
         UINT64 frames = 0;
+        LARGE_INTEGER qpcFreq;
+        QueryPerformanceFrequency(&qpcFreq);
+        LONGLONG nextTick = 0;
+        HANDLE paceTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                  TIMER_ALL_ACCESS);
+        struct TimerGuard { HANDLE h; ~TimerGuard() { if (h) CloseHandle(h); } } timerGuard{paceTimer};
 
         HANDLE waits[] = {newFrame_, terminate_};
         for (;;) {
@@ -177,6 +187,26 @@ private:
 
             if (FAILED(IddCxSwapChainFinishedProcessingFrame(swapChain_))) return;
             if (WaitForSingleObject(terminate_, 0) == WAIT_OBJECT_0) return;
+
+            // Pace to the monitor's refresh rate. Windows composes an indirect display as fast as the driver
+            // takes frames (200+ fps here), which only wastes GPU time: the host can't send more than the
+            // tablet shows. Holding the next acquire until the next refresh tick paces the compositor.
+            UINT hz = g_activeHz.load();
+            if (hz && paceTimer) {
+                LARGE_INTEGER now;
+                QueryPerformanceCounter(&now);
+                LONGLONG period = qpcFreq.QuadPart / hz;
+                if (nextTick == 0 || now.QuadPart - nextTick > period) nextTick = now.QuadPart;  // (re)sync
+                nextTick += period;
+                LONGLONG waitQpc = nextTick - now.QuadPart;
+                if (waitQpc > 0) {
+                    LARGE_INTEGER due;
+                    due.QuadPart = -(waitQpc * 10000000 / qpcFreq.QuadPart);  // relative, 100 ns units
+                    SetWaitableTimerEx(paceTimer, &due, 0, nullptr, nullptr, nullptr, 0);
+                    HANDLE w2[] = {paceTimer, terminate_};
+                    if (WaitForMultipleObjects(2, w2, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) return;
+                }
+            }
         }
     }
 
@@ -199,6 +229,7 @@ struct State {
     IDDCX_MONITOR monitor = nullptr;
     std::unique_ptr<SwapChainProcessor> processor;
     bool wantPlugged = false;
+    WDFFILEOBJECT owner = nullptr;  // handle that plugged the monitor
     Mode mode{2800, 1752, 120};
     Mode plugged{};
 };
@@ -328,6 +359,12 @@ NTSTATUS EvtAdapterCommitModes(IDDCX_ADAPTER, const IDARG_IN_COMMITMODES* in) {
               s.activeSize.cy, s.vSyncFreq.Numerator, s.vSyncFreq.Denominator);
     }
     if (in->PathCount == 0) tdlog("commit modes: no paths");
+    UINT hz = 0;
+    for (UINT i = 0; i < in->PathCount; i++) {
+        const auto& f = in->pPaths[i].TargetVideoSignalInfo.vSyncFreq;
+        if ((in->pPaths[i].Flags & IDDCX_PATH_FLAGS_ACTIVE) && f.Denominator) hz = (f.Numerator + f.Denominator / 2) / f.Denominator;
+    }
+    g_activeHz = hz;
     return STATUS_SUCCESS;
 }
 
@@ -450,6 +487,7 @@ VOID EvtDeviceIoControl(WDFDEVICE, WDFREQUEST request, size_t outLen, size_t inL
                     std::lock_guard<std::mutex> lk(g.mu);
                     g.mode = {args->width & ~1u, args->height & ~1u, args->refreshHz};
                     g.wantPlugged = true;
+                    g.owner = WdfRequestGetFileObject(request);  // only this handle's close unplugs
                 }
                 st = doPlug();
             }
@@ -467,11 +505,14 @@ VOID EvtDeviceIoControl(WDFDEVICE, WDFREQUEST request, size_t outLen, size_t inL
 
 // ----------------------------------------------------------------------------- WDF callbacks
 
-VOID EvtFileCleanup(WDFFILEOBJECT) {
-    // The controlling host closed its handle (or exited): take the monitor away.
+VOID EvtFileCleanup(WDFFILEOBJECT file) {
+    // The handle that plugged the monitor was closed (host exited or crashed): take the monitor away.
+    // Other handles (diagnostics such as `vmtest log`) don't affect it.
     std::lock_guard<std::mutex> op(g.opMu);
     {
         std::lock_guard<std::mutex> lk(g.mu);
+        if (file != g.owner) return;
+        g.owner = nullptr;
         g.wantPlugged = false;
     }
     doUnplug();

@@ -33,7 +33,7 @@ final class StreamClient {
     static final String TAG = "TabletDisplay";
     static final int PORT = 47800;         // adb tunnel: we connect to 127.0.0.1:PORT, adb forwards to the PC
     static final int DIRECT_PORT = 47801;  // USB network (rooted setup): the PC connects to us
-    static final int VERSION = 1;
+    static final int VERSION = 2;  // v2: HELLO carries the stream settings
 
     // host -> tablet
     static final int H_CONFIG = 0x01, H_VIDEO = 0x02, H_CURSOR_POS = 0x03, H_CURSOR_SHAPE = 0x04, H_PONG = 0x05;
@@ -50,6 +50,7 @@ final class StreamClient {
     private final Surface surface;
     private final Listener listener;
     private final int screenW, screenH, refreshHz;
+    private final Settings settings;
 
     private volatile boolean running;
     private volatile boolean connected;
@@ -101,8 +102,9 @@ final class StreamClient {
         return (tabletNanos / 1000 + clockOffsetUs - ptsUs) / 1000.0;
     }
 
-    StreamClient(Surface surface, int screenW, int screenH, int refreshHz, Listener listener) {
+    StreamClient(Surface surface, int screenW, int screenH, int refreshHz, Settings settings, Listener listener) {
         this.surface = surface;
+        this.settings = settings;
         this.screenW = screenW;
         this.screenH = screenH;
         this.refreshHz = refreshHz;
@@ -160,6 +162,12 @@ final class StreamClient {
     }
 
     boolean isConnected() { return connected; }
+
+    /** Ends the current session; the PC reconnects (USB network) or we do (adb tunnel), with fresh settings. */
+    void reconnect() {
+        Socket s = socket;
+        if (s != null) try { s.close(); } catch (IOException ignored) { }
+    }
 
     /** Queue a fully built message (header included) for sending. Safe from any thread. */
     void send(byte[] msg) {
@@ -222,8 +230,10 @@ final class StreamClient {
         Thread pinger = new Thread(this::pingLoop, "td-ping");
         pinger.start();
 
-        ByteBuffer hello = newMessage(C_HELLO, 16);
+        ByteBuffer hello = newMessage(C_HELLO, 36);
         hello.putInt(VERSION).putInt(screenW).putInt(screenH).putInt(refreshHz);
+        hello.putInt(settings.codec()).putInt(settings.fps()).putInt(settings.bitrateKbps()).putInt(settings.scalePct());
+        hello.putInt(Settings.canDecodeHevc() ? 1 : 0);  // capability bits
         send(hello.array());
 
         try {

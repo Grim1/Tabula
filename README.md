@@ -32,6 +32,24 @@ The wire protocol is documented in [PROTOCOL.md](PROTOCOL.md).
 | Local ink preview (volume down toggles) | ✅ verified with simulated strokes |
 | Real S Pen by hand on the extended screen | ✅ works (tilt direction and side button not checked in detail yet) |
 
+## Settings (on the tablet)
+
+Tap **Settings** on the waiting screen, or **hold volume up** during a session. The PC host has no settings
+UI: the tablet sends its settings when it connects. Options given on the host's command line override them.
+
+| Setting | Choices | Applies |
+|---|---|---|
+| Codec | Auto (HEVC if the device can decode it) / H.264 / HEVC | reconnects |
+| Refresh rate | Native / 60 Hz | reconnects |
+| Quality | Low 20 / Standard 40 / High 60 Mbit/s | reconnects |
+| Resolution | 100% / 75% / 50% of the tablet's (bigger UI on the PC, less work to stream) | reconnects |
+| Pen only | Ignore finger touches; only the pen controls the PC | at once |
+| Palm rejection | Ignore fingers while the pen is near the screen | at once |
+| Ink preview | See below | at once |
+| Show mouse cursor | | at once |
+
+A stream change ends the session, and the PC reconnects within a couple of seconds with the new settings.
+
 ## Ink preview (tablet side)
 
 The tablet draws the last ~60 ms of each pen stroke itself, as a thin grey line straight under the nib, and

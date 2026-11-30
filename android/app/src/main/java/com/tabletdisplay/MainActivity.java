@@ -39,7 +39,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
     private SurfaceView surfaceView;
     private CursorOverlay cursor;
     private InkPreview ink;
-    private static final String PREFS = "tabletdisplay", PREF_INK = "inkPreview";
+    private Settings settings;
+    private android.widget.Button settingsButton;
+    private int screenW, screenH, displayHz;
     private TextView status;
     private StreamClient client;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -83,8 +85,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
         cursor = new CursorOverlay(this);
         root.addView(cursor, new FrameLayout.LayoutParams(-1, -1));
 
+        settings = new Settings(this);
         ink = new InkPreview(this);
-        ink.setEnabled2(getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_INK, false));
         root.addView(ink, new FrameLayout.LayoutParams(-1, -1));
 
         status = new TextView(this);
@@ -92,6 +94,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
         status.setTextSize(20);
         status.setGravity(Gravity.CENTER);
         root.addView(status, new FrameLayout.LayoutParams(-1, -1));
+
+        settingsButton = new android.widget.Button(this);
+        settingsButton.setText("Settings");
+        settingsButton.setOnClickListener(b -> openSettings());
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        blp.bottomMargin = (int) (48 * getResources().getDisplayMetrics().density);
+        root.addView(settingsButton, blp);
+        applyLocalSettings();
 
         setContentView(root);
 
@@ -121,11 +131,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
     // Volume down toggles the local ink preview (the PC never sees this key).
     @Override
     public boolean onKeyDown(int keyCode, android.view.KeyEvent event) {
+        if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP) {
+            event.startTracking();  // long press opens the settings
+            return true;
+        }
         if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) {
             if (event.getRepeatCount() == 0) {
                 boolean on = !ink.isOn();
                 ink.setEnabled2(on);
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_INK, on).apply();
+                settings.putBool("inkPreview", on);
                 android.widget.Toast.makeText(this, on ? "Ink preview on" : "Ink preview off",
                         android.widget.Toast.LENGTH_SHORT).show();
             }
@@ -135,8 +149,42 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
     }
 
     @Override
+    public boolean onKeyLongPress(int keyCode, android.view.KeyEvent event) {
+        if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP) {
+            openSettings();
+            return true;
+        }
+        return super.onKeyLongPress(keyCode, event);
+    }
+
+    private void openSettings() {
+        if (screenW == 0) {  // surface not created yet
+            android.util.DisplayMetrics m = getResources().getDisplayMetrics();
+            screenW = Math.max(m.widthPixels, m.heightPixels);
+            screenH = Math.min(m.widthPixels, m.heightPixels);
+            Display d = getDisplay();
+            displayHz = d != null ? Math.round(d.getRefreshRate()) : 60;
+        }
+        SettingsDialog.show(this, settings, screenW, screenH, displayHz, new SettingsDialog.Callbacks() {
+            @Override public void onLocalSettingsChanged() { applyLocalSettings(); }
+            @Override public void onStreamSettingsChanged() {
+                StreamClient c = client;
+                if (c != null) c.reconnect();
+            }
+        });
+    }
+
+    private void applyLocalSettings() {
+        ink.setEnabled2(settings.inkPreview());
+        cursor.setVisibility(settings.showCursor() ? View.VISIBLE : View.GONE);
+        if (settings.penOnly()) liftAllTouches();
+        if (getWindow().peekDecorView() != null) hideSystemBars();
+    }
+
+    @Override
     public boolean onKeyUp(int keyCode, android.view.KeyEvent event) {
-        if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) return true;
+        if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP)
+            return true;
         return super.onKeyUp(keyCode, event);
     }
 
@@ -175,7 +223,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
             w = getResources().getDisplayMetrics().widthPixels;
             h = getResources().getDisplayMetrics().heightPixels;
         }
-        client = new StreamClient(s, Math.max(w, h), Math.min(w, h), Math.round(hz), this);
+        screenW = Math.max(w, h);
+        screenH = Math.min(w, h);
+        displayHz = Math.round(hz);
+        client = new StreamClient(s, screenW, screenH, displayHz, settings, this);
         client.start();
     }
 
@@ -196,6 +247,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
         ui.post(() -> {
             status.setText(text);
             status.setVisibility(connected ? View.GONE : View.VISIBLE);
+            settingsButton.setVisibility(connected ? View.GONE : View.VISIBLE);
             if (!connected) cursor.setPos(0, 0, false);
         });
     }
@@ -214,7 +266,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
         int tool = ev.getToolType(ev.getActionIndex());
         if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) {
             onPen(v, ev);
-        } else if (tool == MotionEvent.TOOL_TYPE_FINGER) {
+        } else if (tool == MotionEvent.TOOL_TYPE_FINGER && !settings.penOnly()) {
             onTouch(v, ev);
         }
     }
@@ -313,7 +365,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
 
     private void onTouch(View v, MotionEvent ev) {
         int am = ev.getActionMasked();
-        boolean palmWindow = penInRange || SystemClock.uptimeMillis() - penLeftAt < PALM_REJECT_MS;
+        boolean palmWindow = settings.palmRejection()
+                && (penInRange || SystemClock.uptimeMillis() - penLeftAt < PALM_REJECT_MS);
         if (palmWindow && activeTouches.size() == 0) return;
 
         float w = v.getWidth(), h = v.getHeight();

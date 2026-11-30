@@ -34,6 +34,7 @@ struct Options {
     int fps = 0;  // 0 = monitor refresh rate
     int bitrateKbps = 40000;
     bool hevc = false;
+    bool codecSet = false, bitrateSet = false;  // given on the command line (overrides the tablet's settings)
     bool adb = true;
     bool virtualMonitor = true;
     enum class Transport { Auto, Usb, Adb } transport = Transport::Auto;
@@ -272,7 +273,7 @@ void runInkTest(RECT r, int seconds, std::atomic<bool>& running) {
     DestroyWindow(hwnd);
 }
 
-void runSession(SOCKET sock, const Options& opt) {
+void runSession(SOCKET sock, const Options& cliOpt) {
     Connection conn(sock);
 
     uint8_t type;
@@ -285,16 +286,40 @@ void runSession(SOCKET sock, const Options& opt) {
     std::memcpy(&hello, payload.data(), sizeof(hello));
     LOG("tablet connected: %ux%u @ %uHz (protocol v%u)", hello.screenW, hello.screenH, hello.refreshHz, hello.version);
 
+    // Stream settings chosen in the tablet app (protocol v2+). Options given on the command line win.
+    proto::HelloSettings hs{};
+    if (payload.size() >= sizeof(proto::Hello) + sizeof(proto::HelloSettings))
+        std::memcpy(&hs, payload.data() + sizeof(proto::Hello), sizeof(hs));
+    Options opt = cliOpt;
+    const bool knowsCaps = hello.version >= 2;
+    const bool hevcOk = !knowsCaps || (hs.caps & proto::CAP_HEVC) != 0;
+    if (!cliOpt.codecSet)
+        opt.hevc = knowsCaps && hevcOk && (hs.codec == proto::CODEC_PREF_HEVC || hs.codec == proto::CODEC_PREF_AUTO);
+    if (opt.hevc && !hevcOk) {
+        LOG("the tablet can't decode HEVC: using H.264");
+        opt.hevc = false;
+    }
+    if (!cliOpt.fps && hs.fps) opt.fps = (int)hs.fps;
+    if (!cliOpt.bitrateSet && hs.bitrateKbps) opt.bitrateKbps = (int)hs.bitrateKbps;
+    uint32_t monW = hello.screenW, monH = hello.screenH;
+    if (hs.scalePct >= 25 && hs.scalePct < 100) {
+        monW = (hello.screenW * hs.scalePct / 100) & ~7u;
+        monH = (hello.screenH * hs.scalePct / 100) & ~1u;
+    }
+    if (knowsCaps)
+        LOG("tablet settings: codec %s, %u Hz, %d kbps, resolution %ux%u (%u%%)", opt.hevc ? "HEVC" : "H.264",
+            opt.fps ? (unsigned)opt.fps : hello.refreshHz, opt.bitrateKbps, monW, monH, hs.scalePct ? hs.scalePct : 100);
+
     // Plug in our virtual monitor at the tablet's native mode and wait for Windows to bring it up.
     VirtualMonitor vmon;
     auto outs = enumerateOutputs();
     int idx = -1;
-    if (opt.display < 0 && opt.virtualMonitor && vmon.plug(hello.screenW, hello.screenH, opt.fps ? (unsigned)opt.fps : hello.refreshHz)) {
+    if (opt.display < 0 && opt.virtualMonitor && vmon.plug(monW, monH, opt.fps ? (unsigned)opt.fps : hello.refreshHz)) {
         for (int i = 0; i < 80 && idx < 0; i++) {
             outs = enumerateOutputs();
             for (size_t k = 0; k < outs.size(); k++) {
                 const RECT& r = outs[k].desc.DesktopCoordinates;
-                if ((uint32_t)(r.right - r.left) == hello.screenW && (uint32_t)(r.bottom - r.top) == hello.screenH)
+                if ((uint32_t)(r.right - r.left) == monW && (uint32_t)(r.bottom - r.top) == monH)
                     idx = (int)k;
             }
             // Windows picks its own layout for a monitor set it hasn't seen before (often "Duplicate").
@@ -306,7 +331,7 @@ void runSession(SOCKET sock, const Options& opt) {
             if (idx < 0) Sleep(100);
         }
         if (idx < 0) {
-            LOG("virtual monitor did not show up as %ux%u; unplugging it again", hello.screenW, hello.screenH);
+            LOG("virtual monitor did not show up as %ux%u; unplugging it again", monW, monH);
             vmon.close();
             Sleep(1500);
             outs = enumerateOutputs();
@@ -623,7 +648,7 @@ void usage() {
         "  --fps N           refresh rate of the virtual monitor and encoder, e.g. 60 to halve the load\n"
         "                    (default: the tablet's refresh rate)\n"
         "  --bitrate KBPS    target bitrate in kbit/s (default 40000)\n"
-        "  --hevc            use HEVC instead of H.264\n"
+        "  --hevc / --h264   force the codec (default: the tablet app's setting)\n"
         "  --no-adb          don't run 'adb reverse' / launch the app\n"
         "  --encoder E       auto (default): NVENC directly if available, else Media Foundation;\n"
         "                    nvenc / mf to force one\n"
@@ -733,8 +758,9 @@ int main(int argc, char** argv) {
         else if (a == "--display") opt.display = std::atoi(next());
         else if (a == "--size") std::sscanf(next(), "%dx%d", &opt.encW, &opt.encH);
         else if (a == "--fps") opt.fps = std::atoi(next());
-        else if (a == "--bitrate") opt.bitrateKbps = std::atoi(next());
-        else if (a == "--hevc") opt.hevc = true;
+        else if (a == "--bitrate") opt.bitrateKbps = std::atoi(next()), opt.bitrateSet = true;
+        else if (a == "--hevc") opt.hevc = opt.codecSet = true;
+        else if (a == "--h264") opt.hevc = false, opt.codecSet = true;
         else if (a == "--no-adb") opt.adb = false;
         else if (a == "--no-virtual") opt.virtualMonitor = false;
         else if (a == "--serial") _putenv_s("ANDROID_SERIAL", next());

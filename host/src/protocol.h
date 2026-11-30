@@ -33,6 +33,16 @@ enum TouchState : uint8_t { T_DOWN = 1, T_MOVE = 2, T_UP = 3 };
 struct Hello {
     uint32_t version, screenW, screenH, refreshHz;
 };
+// Follows Hello from protocol v2 on: stream settings chosen in the tablet app. 0 = host default.
+struct HelloSettings {
+    uint32_t codec;        // CODEC_PREF_*
+    uint32_t fps;          // virtual monitor / encoder refresh rate
+    uint32_t bitrateKbps;
+    uint32_t scalePct;     // virtual monitor resolution in % of the tablet's (100, 75, 50)
+    uint32_t caps;         // CAP_* bits: what the tablet can do
+};
+enum : uint32_t { CODEC_PREF_AUTO = 0, CODEC_PREF_H264 = 1, CODEC_PREF_HEVC = 2 };
+enum : uint32_t { CAP_HEVC = 1 };
 struct PenMsg {
     uint8_t action, buttons;
     float x, y, pressure, tiltX, tiltY, rotation;

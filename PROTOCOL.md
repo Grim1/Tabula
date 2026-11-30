@@ -32,6 +32,7 @@ All integers and floats are little-endian.
 | 0x13 | KEYFRAME | empty — asks the encoder for an IDR frame (sent after a decoder hiccup). |
 | 0x14 | PING     | `u64 t` (tablet `System.nanoTime()`). |
 | 0x15 | STATS    | UTF-8 text line with the tablet's fps/latency stats; the host logs it. |
+| 0x16 | CLOCK    | `i64 offsetUs`: host µs = tablet `System.nanoTime()` / 1000 + offsetUs (from the ping/pong sync; used to time pen samples). |
 
 * `x`, `y` are normalised 0..1 over the video area.
 * pen `action`: 0 hover, 1 down, 2 move (in contact), 3 up, 4 left proximity.

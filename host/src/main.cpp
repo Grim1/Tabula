@@ -224,6 +224,54 @@ void runMotionTest(RECT r, int seconds, std::atomic<bool>& running) {
     DestroyWindow(hwnd);
 }
 
+// ---- TD_INK_TEST=<seconds>: a minimal drawing app covering only the streamed monitor. It paints every pen
+// contact immediately, so the host can time "pen injected -> frame with the ink presented".
+LRESULT CALLBACK inkProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_POINTERDOWN || m == WM_POINTERUPDATE) {
+        UINT32 id = GET_POINTERID_WPARAM(w);
+        POINTER_INFO pi{};
+        if (GetPointerInfo(id, &pi) && (pi.pointerFlags & POINTER_FLAG_INCONTACT)) {
+            POINT pt = pi.ptPixelLocation;
+            ScreenToClient(h, &pt);
+            HDC dc = GetDC(h);
+            SelectObject(dc, GetStockObject(BLACK_BRUSH));
+            Ellipse(dc, pt.x - 4, pt.y - 4, pt.x + 4, pt.y + 4);
+            ReleaseDC(h, dc);
+        }
+        return 0;
+    }
+    if (m == WM_ERASEBKGND) {
+        RECT r;
+        GetClientRect(h, &r);
+        FillRect((HDC)w, &r, (HBRUSH)GetStockObject(WHITE_BRUSH));
+        return 1;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+void runInkTest(RECT r, int seconds, std::atomic<bool>& running) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = inkProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"TDInkTest";
+    RegisterClassW(&wc);
+    HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"ink test", WS_POPUP | WS_VISIBLE,
+                                r.left, r.top, r.right - r.left, r.bottom - r.top, nullptr, nullptr, wc.hInstance,
+                                nullptr);
+    if (!hwnd) return;
+    int64_t end = nowUs() + seconds * 1000000LL, nextClear = nowUs() + 2000000;
+    while (running && nowUs() < end) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        if (nowUs() > nextClear) {  // keep the canvas fresh so new dots always change pixels
+            InvalidateRect(hwnd, nullptr, TRUE);
+            nextClear = nowUs() + 2000000;
+        }
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 2, QS_ALLINPUT);
+    }
+    DestroyWindow(hwnd);
+}
+
 void runSession(SOCKET sock, const Options& opt) {
     Connection conn(sock);
 
@@ -322,6 +370,14 @@ void runSession(SOCKET sock, const Options& opt) {
     std::atomic<bool> running{true};
     std::atomic<bool> keyRequest{true};
     std::atomic<uint32_t> penMsgs{0}, touchMsgs{0};
+    // Pen timing. clockOffsetUs maps tablet time to ours (sent by the tablet). inkPendingUs is when the oldest
+    // pen contact not yet seen in a captured frame was injected (only measured with TD_INK_TEST).
+    std::atomic<int64_t> clockOffsetUs{0};
+    std::atomic<bool> clockValid{false};
+    std::atomic<int64_t> inkPendingUs{0};
+    static const bool inkTest = std::getenv("TD_INK_TEST") != nullptr;
+    std::mutex penStatMu;
+    std::vector<double> penInMs, inkMs;
 
     // ---- receive thread: input injection, keyframe requests, ping
     static const bool debugInput = std::getenv("TD_DEBUG") != nullptr;
@@ -339,6 +395,15 @@ void runSession(SOCKET sock, const Options& opt) {
                                 m.pressure, m.tiltX, m.tiltY);
                         inj.pen(m);
                         penMsgs++;
+                        if (m.action == 1 || m.action == 2) {  // contact: down / move
+                            int64_t now = nowUs();
+                            if (clockValid) {
+                                std::lock_guard<std::mutex> lk(penStatMu);
+                                penInMs.push_back((now - ((int64_t)(m.timeNs / 1000) + clockOffsetUs.load())) / 1000.0);
+                            }
+                            int64_t zero = 0;
+                            if (inkTest) inkPendingUs.compare_exchange_strong(zero, now);
+                        }
                     }
                     break;
                 case proto::C_TOUCH:
@@ -362,6 +427,14 @@ void runSession(SOCKET sock, const Options& opt) {
                     conn.send(proto::H_PONG, r.data(), (uint32_t)r.size());
                     break;
                 }
+                case proto::C_CLOCK:
+                    if (p.size() >= 8) {
+                        int64_t off;
+                        std::memcpy(&off, p.data(), 8);
+                        clockOffsetUs = off;
+                        clockValid = true;
+                    }
+                    break;
                 case proto::C_STATS:
                     LOG("  tablet: %.*s", (int)p.size(), (const char*)p.data());
                     break;
@@ -374,7 +447,11 @@ void runSession(SOCKET sock, const Options& opt) {
     });
 
     std::thread motion;
-    if (const char* mt = std::getenv("TD_MOTION_TEST")) {
+    if (const char* it = std::getenv("TD_INK_TEST")) {
+        RECT r = mr;
+        int secs = std::max(1, atoi(it));
+        motion = std::thread([r, secs, &running] { runInkTest(r, secs, running); });
+    } else if (const char* mt = std::getenv("TD_MOTION_TEST")) {
         RECT r = mr;
         int secs = std::max(1, atoi(mt));
         motion = std::thread([r, secs, &running] { runMotionTest(r, secs, running); });
@@ -465,6 +542,14 @@ void runSession(SOCKET sock, const Options& opt) {
 
         const int64_t now = nowUs();
         if (image) pending = true;
+        if (image && inkTest) {
+            int64_t since = inkPendingUs.load();
+            if (since && cap.lastPresentUs() > since) {
+                std::lock_guard<std::mutex> lk(penStatMu);
+                inkMs.push_back((cap.lastPresentUs() - since) / 1000.0);
+                inkPendingUs = 0;
+            }
+        }
         if (pending && now - lastEncodeUs >= periodUs - 500) {
             pending = false;
             lastEncodeUs = now;
@@ -493,6 +578,22 @@ void runSession(SOCKET sock, const Options& opt) {
                 "pen %u, touch %u",
                 cap.takeDesktopFrames() / s, framesOut / s, bytesOut * 8 / s / 1e6, encMs.avg(), encMs.max, capMs.avg(), capMs.max,
                 penMsgs.exchange(0), touchMsgs.exchange(0));
+            {
+                std::lock_guard<std::mutex> lk(penStatMu);
+                auto summary = [](std::vector<double>& v) {
+                    if (v.empty()) return std::string("-");
+                    std::sort(v.begin(), v.end());
+                    double sum = 0;
+                    for (double x : v) sum += x;
+                    char b[64];
+                    std::snprintf(b, sizeof(b), "%.1f/%.1f/%.1f", sum / v.size(), v[v.size() * 95 / 100], v.back());
+                    v.clear();
+                    return std::string(b);
+                };
+                if (!penInMs.empty() || !inkMs.empty())
+                    LOG("  pen (avg/p95/max ms): tablet event -> host %s, injected -> ink presented %s",
+                        summary(penInMs).c_str(), summary(inkMs).c_str());
+            }
             framesOut = bytesOut = 0;
             encMs = {};
             capMs = {};

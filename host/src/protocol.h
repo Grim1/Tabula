@@ -19,6 +19,7 @@ enum MsgType : uint8_t {
     C_TOUCH = 0x12,
     C_KEYFRAME = 0x13,
     C_PING = 0x14,
+    C_CLOCK = 0x16,  // i64 offsetUs: host_us = tablet_ns / 1000 + offsetUs
     C_STATS = 0x15,  // UTF-8 text line with the tablet's latency/fps stats (logged by the host)
 };
 

@@ -38,7 +38,7 @@ final class StreamClient {
     // host -> tablet
     static final int H_CONFIG = 0x01, H_VIDEO = 0x02, H_CURSOR_POS = 0x03, H_CURSOR_SHAPE = 0x04, H_PONG = 0x05;
     // tablet -> host
-    static final int C_HELLO = 0x10, C_PEN = 0x11, C_TOUCH = 0x12, C_KEYFRAME = 0x13, C_PING = 0x14, C_STATS = 0x15;
+    static final int C_HELLO = 0x10, C_PEN = 0x11, C_TOUCH = 0x12, C_KEYFRAME = 0x13, C_PING = 0x14, C_STATS = 0x15, C_CLOCK = 0x16;
 
     interface Listener {
         void onStatus(String text, boolean connected);
@@ -348,6 +348,10 @@ final class StreamClient {
                             if (pingRtt[i] > 0 && (best < 0 || pingRtt[i] < pingRtt[best])) best = i;
                         clockOffsetUs = pingOffset[best];
                         clockValid = true;
+                        // Tell the host too, so it can time our pen samples (host_us = tablet_ns / 1000 + offset).
+                        ByteBuffer c = newMessage(C_CLOCK, 8);
+                        c.putLong(clockOffsetUs);
+                        send(c.array());
                     }
                     break;
                 }

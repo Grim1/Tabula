@@ -188,6 +188,19 @@ cuts the transfer from about 12 ms to about 4 ms. The adb tunnel also couldn't s
 On top of that comes up to one tablet refresh (8 ms) until it's on screen. The decoder's frame-rendered
 callback on this device only echoes timestamps, so that last step isn't measured.
 
+Pen to ink (`TD_INK_TEST=<s>` opens a minimal drawing window on the tablet screen; strokes simulated with
+`adb shell input stylus swipe`):
+
+| Stage | avg | p95 |
+|---|---|---|
+| Tablet pen event → PC | 3.0 ms | ~5 ms |
+| Injected → frame with the ink presented | 2.1 ms | ~4 ms |
+| Presented → decoded on the tablet | 15.2 ms | ~19 ms |
+| **Pen → ink decoded** | **~20 ms** | |
+
+Then add up to one tablet refresh (8 ms), the drawing app's own rendering (usually 1–3 of its frames) and the
+S Pen digitiser.
+
 Things found:
 * Windows composes an indirect display as fast as the driver takes frames (200+ fps). The host caps encoding
   at the tablet's refresh rate and always takes the newest frame. Without the cap it sent ~176 fps / 56 Mbit/s.

@@ -16,7 +16,7 @@ enum : UINT {
     ID_ENC_AUTO = 10, ID_ENC_NVENC, ID_ENC_MF,
     ID_TR_AUTO = 20, ID_TR_USB, ID_TR_ADB,
     ID_DEV_FIRST = 30, ID_DEV_BASE = 31,  // 31.. = devices from `adb devices -l`
-    ID_STARTUP = 100, ID_LOG, ID_QUIT,
+    ID_STARTUP = 100, ID_LOG, ID_QUIT, ID_REINSTALL,
 };
 
 HWND g_wnd = nullptr;
@@ -101,6 +101,8 @@ void showMenu() {
     if (devices.empty()) AppendMenuW(dev, MF_STRING | MF_GRAYED, 0, L"No devices found (USB debugging on?)");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)dev, L"Device");
 
+    if (GetFileAttributesW((exeDir() + L"\\Tabula.apk").c_str()) != INVALID_FILE_ATTRIBUTES)
+        AppendMenuW(m, MF_STRING, ID_REINSTALL, L"Reinstall app on device");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (startWithWindows() ? MF_CHECKED : 0), ID_STARTUP, L"Start with Windows");
     AppendMenuW(m, MF_STRING, ID_LOG, L"Open log");
@@ -126,6 +128,10 @@ void showMenu() {
         case ID_TR_ADB: s.transport = PcSettings::Transport::Adb; apply(s); break;
         case ID_DEV_FIRST: s.serial.clear(); apply(s); break;
         case ID_STARTUP: setStartWithWindows(!startWithWindows()); break;
+        case ID_REINSTALL:
+            g_reinstallApp = true;
+            g_restart = true;
+            break;
         case ID_LOG: ShellExecuteW(nullptr, L"open", logPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
         case ID_QUIT:
             g_quit = true;

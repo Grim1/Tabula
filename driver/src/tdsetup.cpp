@@ -91,6 +91,36 @@ static int remove() {
             fwprintf(stderr, L"DiUninstallDevice failed: %lu\n", GetLastError());
     });
     wprintf(L"removed %d device(s)\n", n);
+
+    // Delete our package(s) from the driver store: the oem*.inf copies Windows made of our INF.
+    wchar_t infDir[MAX_PATH];
+    GetWindowsDirectoryW(infDir, MAX_PATH);
+    wcscat_s(infDir, L"\\INF\\");
+    std::wstring pattern = std::wstring(infDir) + L"oem*.inf";
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW(pattern.c_str(), &fd);
+    int pkgs = 0;
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            std::wstring path = std::wstring(infDir) + fd.cFileName;
+            HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (h == INVALID_HANDLE_VALUE) continue;
+            std::string text(64 * 1024, '\0');
+            DWORD got = 0;
+            ReadFile(h, text.data(), (DWORD)text.size(), &got, nullptr);
+            CloseHandle(h);
+            text.resize(got);
+            if (text.find("Root\\TabletDisplay") == std::string::npos) continue;
+            if (SetupUninstallOEMInfW(fd.cFileName, SUOI_FORCEDELETE, nullptr)) {
+                wprintf(L"removed driver package %ls\n", fd.cFileName);
+                pkgs++;
+            } else {
+                fwprintf(stderr, L"could not remove driver package %ls: %lu\n", fd.cFileName, GetLastError());
+            }
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    if (pkgs == 0) wprintf(L"no driver package in the driver store\n");
     return 0;
 }
 

@@ -787,6 +787,26 @@ int runPenTest(int display) {
 std::atomic<bool> g_serviceDone{false};
 
 
+// Newly connected device: install/update the app, wake the screen (the app only listens while it's visible)
+// and bring the app to the front. Done once per connection, so a screen the user turns off stays off.
+void startAppOnDevice() {
+    ensureAppOnDevice(g_reinstallApp.exchange(false));
+    system("adb shell input keyevent KEYCODE_WAKEUP >nul 2>&1");
+    system("adb shell wm dismiss-keyguard >nul 2>&1");  // works when there's no PIN/pattern
+    system("adb shell am start -n app.tabula/.MainActivity >nul 2>&1");
+}
+
+// True when adb sees a device (so installing the app makes sense).
+bool runCaptureState() {
+    std::string out;
+    if (FILE* p = _popen("adb get-state 2>nul", "r")) {
+        char buf[64];
+        while (fgets(buf, sizeof(buf), p)) out += buf;
+        _pclose(p);
+    }
+    return out.find("device") != std::string::npos;
+}
+
 // The streaming service: finds the device, connects (USB network or adb tunnel) and runs sessions until quit.
 void serviceLoop(Options opt, SOCKET ls) {
     const Options cli = opt;
@@ -825,6 +845,7 @@ void serviceLoop(Options opt, SOCKET ls) {
     setStatus("Waiting for a device...");
 
     auto tune = [](SOCKET s) {
+        SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
         int nd = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nd, sizeof(nd));
         int sb = 4 << 20;
@@ -853,7 +874,7 @@ void serviceLoop(Options opt, SOCKET ls) {
                     reverseActive = false;
                 }
                 if (!appLaunched) {
-                    system("adb shell am start -n app.tabula/.MainActivity >nul 2>&1");
+                    startAppOnDevice();
                     appLaunched = true;
                 }
                 LOG("waiting for the tablet app on [%s%%%u]:%u (USB network) ...", link.tabletAddr.c_str(),
@@ -870,6 +891,8 @@ void serviceLoop(Options opt, SOCKET ls) {
                     continue;
                 }
                 LOG("tablet app not reachable over the USB network");
+            } else if (link.result == UsbLink::NoDevice) {
+                appLaunched = false;  // unplugged: start the app again when a device shows up
             } else if (link.result == UsbLink::NoRoot) {
                 if (opt.transport == Options::Transport::Usb) {
                     LOG("--transport usb needs root on the tablet");
@@ -893,8 +916,14 @@ void serviceLoop(Options opt, SOCKET ls) {
         // Re-applied now and then: the reverse is lost whenever the USB cable is replugged.
         if (opt.adb && (!reverseActive || nowUs() - lastAdb > 3000000)) {
             if (!reverseActive) LOG("waiting for the tablet on port %u (adb tunnel) ...", proto::kPort);
-            runAdbSetup(!appLaunched);
-            appLaunched = reverseActive = true;
+            bool online = opt.adb && runCaptureState();
+            if (!online) appLaunched = false;  // unplugged: start the app again when a device shows up
+            runAdbSetup(false);
+            if (online && !appLaunched) {
+                startAppOnDevice();
+                appLaunched = true;
+            }
+            reverseActive = true;
             lastAdb = nowUs();
         }
         // Wait a few seconds for the app; in auto mode then give the USB network another chance.
@@ -931,6 +960,14 @@ int main(int argc, char** argv) {
     bool wantConsole = false;
     for (int i = 1; i < argc; i++) wantConsole |= std::strcmp(argv[i], "--console") == 0;
     attachConsole(wantConsole);
+    {
+        std::wstring dir = exeDir();
+        if (GetFileAttributesW((dir + L"\\adb.exe").c_str()) != INVALID_FILE_ATTRIBUTES) {
+            const wchar_t* path = _wgetenv(L"PATH");
+            _wputenv_s(L"PATH", (dir + L";" + (path ? path : L"")).c_str());
+        }
+    }
+    LOG("Tabula " TABULA_VERSION);
     g_verboseStats = wantConsole || std::getenv("TD_STATS") != nullptr;
     Options opt;
     for (int i = 1; i < argc; i++) {
@@ -996,7 +1033,10 @@ int main(int argc, char** argv) {
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     timeBeginPeriod(1);
 
-    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    // Not inheritable: child processes (adb, whose server lives on) must not keep our sockets open, or the
+    // port stays taken after Tabula exits.
+    SOCKET ls = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0,
+                           WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
     BOOL yes = TRUE;
     setsockopt(ls, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&yes, sizeof(yes));
     sockaddr_in addr{};

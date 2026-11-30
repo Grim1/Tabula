@@ -12,3 +12,5 @@ host/tools/*.obj
 android/release.jks
 android/keystore.properties
 *.jks
+installer/stage/
+installer/Output/

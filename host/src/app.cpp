@@ -7,6 +7,7 @@
 
 std::atomic<bool> g_quit{false};
 std::atomic<bool> g_restart{false};
+std::atomic<bool> g_reinstallApp{false};
 
 namespace {
 std::mutex g_statusMu;
@@ -140,4 +141,48 @@ void setStartWithWindows(bool on) {
         RegDeleteValueW(k, L"Tabula");
     }
     RegCloseKey(k);
+}
+
+// ---------------------------------------------------------------- bundled app
+
+std::wstring exeDir() {
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring d = exe;
+    return d.substr(0, d.find_last_of(L"\\/"));
+}
+
+namespace {
+std::string runCapture(const std::string& cmd) {
+    std::string out;
+    if (FILE* p = _popen((cmd + " 2>&1").c_str(), "r")) {
+        char buf[512];
+        while (fgets(buf, sizeof(buf), p)) out += buf;
+        _pclose(p);
+    }
+    return out;
+}
+}  // namespace
+
+bool ensureAppOnDevice(bool force) {
+    std::wstring apk = exeDir() + L"\\Tabula.apk";
+    if (GetFileAttributesW(apk.c_str()) == INVALID_FILE_ATTRIBUTES) return true;  // dev build: nothing bundled
+    if (!force) {
+        std::string info = runCapture("adb shell dumpsys package app.tabula");
+        if (info.find("versionName=" TABULA_VERSION) != std::string::npos) return true;  // up to date
+        LOG(info.find("versionName=") == std::string::npos ? "Tabula app not on the device: installing it"
+                                                           : "Tabula app on the device is another version: updating it");
+    }
+    setStatus("Installing the Tabula app on the device...");
+    std::string out = runCapture("adb install -r \"" + utf8(apk) + "\"");
+    if (out.find("Success") != std::string::npos) {
+        LOG("app installed");
+        return true;
+    }
+    LOG("app install failed: %s", out.c_str());
+    if (out.find("INSTALL_FAILED_UPDATE_INCOMPATIBLE") != std::string::npos)
+        setStatus("App install failed: uninstall the old Tabula app on the device first");
+    else
+        setStatus("App install failed (see log)");
+    return false;
 }

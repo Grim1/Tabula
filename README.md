@@ -65,7 +65,21 @@ isn't drawn while the side button is held or with the eraser end.
 Off by default: over the USB link the stream is fast enough that the preview adds little. **Volume down** on
 the tablet toggles it (the PC never sees that key). The setting is remembered.
 
-## Build
+## Install (any Windows 10 2004+ / 11 PC)
+
+Run `Tabula-Setup-0.2.exe` (built with `installeruild.ps1`, see below). It asks for admin once, installs to
+`C:\Program Files\Tabula` (Tabula, adb, the Android app and the virtual monitor driver), trusts the driver's
+certificate and adds Start menu entries and optionally Start with Windows. Uninstall it under **Apps & features**:
+that removes the driver, the certificate trust and the autostart entry. Your settings in `%APPDATA%\Tabula` are
+kept.
+
+On the phone or tablet, turn on **USB debugging** once (Developer options). When a device connects, Tabula installs
+or updates the app on it, wakes its screen and opens the app. A PIN or pattern lock has to be unlocked by hand.
+The faster USB network mode needs a rooted device.
+
+The driver and app are signed with this project's own keys, not a commercial certificate. Windows SmartScreen
+may warn about an unknown publisher, and installing means trusting this project's driver certificate on that PC.
+
 
 **Android** (JDK from Android Studio, Gradle and AGP are already in the local cache):
 
@@ -85,6 +99,9 @@ same key. Without them the release build falls back to the debug key.
 ```powershell
 host\build.bat
 ```
+
+**Installer**: `pwsh -File installeruild.ps1` builds the host, the driver and the Android app and packages
+`installer\Output\Tabula-Setup-<version>.exe` with Inno Setup 7 (installed per user, no admin).
 
 **Icons** (app icon, tray/exe icon and `docs/icon.png`) are generated from one design:
 `python tools/make_icons.py` (needs Pillow).

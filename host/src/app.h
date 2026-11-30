@@ -7,9 +7,17 @@
 
 #include "encoder.h"
 
-// Set by the tray: quit the app / end the current session and re-read the PC settings.
+// Set by the tray: quit the app / end the current session and re-read the PC settings /
+// (re)install the Tabula app on the device before connecting.
 extern std::atomic<bool> g_quit;
 extern std::atomic<bool> g_restart;
+extern std::atomic<bool> g_reinstallApp;
+
+// The installed layout ships adb.exe and Tabula.apk next to tabula.exe.
+std::wstring exeDir();
+// Installs the bundled Tabula.apk if the device lacks the app or has another version (or force).
+// Returns false only if an install was needed and failed.
+bool ensureAppOnDevice(bool force);
 
 // Status shown in the tray tooltip and menu (thread-safe).
 void setStatus(const std::string& line);

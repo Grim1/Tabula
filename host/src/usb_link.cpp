@@ -140,7 +140,8 @@ UsbLink setupUsbLink() {
 }
 
 SOCKET connectUsbLink(const UsbLink& link, int timeoutMs) {
-    SOCKET s = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+    SOCKET s = WSASocketW(AF_INET6, SOCK_STREAM, IPPROTO_TCP, nullptr, 0,
+                          WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);  // see main.cpp
     if (s == INVALID_SOCKET) return s;
     u_long nb = 1;
     ioctlsocket(s, FIONBIO, &nb);

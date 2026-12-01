@@ -4,6 +4,7 @@
 
 #include <cstdarg>
 #include <mutex>
+#include <vector>
 
 std::atomic<bool> g_quit{false};
 std::atomic<bool> g_restart{false};
@@ -155,11 +156,7 @@ std::wstring exeDir() {
 namespace {
 std::string runCapture(const std::string& cmd) {
     std::string out;
-    if (FILE* p = _popen((cmd + " 2>&1").c_str(), "r")) {
-        char buf[512];
-        while (fgets(buf, sizeof(buf), p)) out += buf;
-        _pclose(p);
-    }
+    runQuiet(cmd, &out);
     return out;
 }
 }  // namespace
@@ -185,4 +182,70 @@ bool ensureAppOnDevice(bool force) {
     else
         setStatus("App install failed (see log)");
     return false;
+}
+
+// ---------------------------------------------------------------- windowless commands
+
+int runQuiet(const std::string& cmd, std::string* out) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+
+    // Hand the child only these two handles (nothing else of ours leaks into adb's long-lived server).
+    SIZE_T attrSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+    std::vector<uint8_t> attrBuf(attrSize);
+    auto* attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)attrBuf.data();
+    InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize);
+    HANDLE inherit[2] = {wr, nul};
+    UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof(inherit), nullptr, nullptr);
+
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = nul;
+    si.StartupInfo.hStdOutput = wr;
+    si.StartupInfo.hStdError = wr;
+    std::wstring line = L"cmd.exe /d /s /c \"" + wide(cmd) + L"\"";
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &si.StartupInfo, &pi);
+    DeleteProcThreadAttributeList(attrs);
+    CloseHandle(wr);  // our copy: the pipe ends when the child (and its children) close theirs
+    CloseHandle(nul);
+    if (!ok) {
+        CloseHandle(rd);
+        return -1;
+    }
+    // Read until the child exits. adb may leave its background server holding the pipe, so stop reading once the
+    // command itself has finished and nothing more is waiting.
+    char buf[4096];
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr)) break;  // pipe closed
+        if (avail) {
+            DWORD got = 0;
+            if (!ReadFile(rd, buf, sizeof(buf), &got, nullptr) || !got) break;
+            if (out) out->append(buf, got);
+            continue;
+        }
+        if (WaitForSingleObject(pi.hProcess, 10) == WAIT_OBJECT_0) {
+            // Drain anything written just before exit.
+            while (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail) {
+                DWORD got = 0;
+                if (!ReadFile(rd, buf, sizeof(buf), &got, nullptr) || !got) break;
+                if (out) out->append(buf, got);
+            }
+            break;
+        }
+    }
+    CloseHandle(rd);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return (int)code;
 }

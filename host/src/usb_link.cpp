@@ -1,5 +1,7 @@
 #include "usb_link.h"
 
+#include "app.h"
+
 #include <iphlpapi.h>
 
 #include <cstdio>
@@ -11,11 +13,7 @@ namespace {
 // Runs a command and returns its stdout (stderr discarded).
 std::string run(const std::string& cmd) {
     std::string out;
-    FILE* p = _popen((cmd + " 2>nul").c_str(), "r");
-    if (!p) return out;
-    char buf[512];
-    while (fgets(buf, sizeof(buf), p)) out += buf;
-    _pclose(p);
+    runQuiet(cmd + " 2>nul", &out);
     return out;
 }
 

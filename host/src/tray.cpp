@@ -31,10 +31,14 @@ struct AdbDevice {
 
 std::vector<AdbDevice> listDevices() {
     std::vector<AdbDevice> out;
-    FILE* p = _popen("adb devices -l 2>nul", "r");
-    if (!p) return out;
-    char line[512];
-    while (fgets(line, sizeof(line), p)) {
+    std::string text;
+    runQuiet("adb devices -l 2>nul", &text);
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        std::string lineStr = text.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+        pos = eol == std::string::npos ? text.size() : eol + 1;
+        const char* line = lineStr.c_str();
         char serial[128], state[64];
         if (std::sscanf(line, "%127s %63s", serial, state) != 2 || std::strcmp(state, "device") != 0) continue;
         AdbDevice d{serial, serial};
@@ -45,7 +49,6 @@ std::vector<AdbDevice> listDevices() {
         }
         out.push_back(d);
     }
-    _pclose(p);
     return out;
 }
 

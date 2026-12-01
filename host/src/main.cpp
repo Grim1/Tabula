@@ -669,8 +669,8 @@ void runSession(SOCKET sock, const Options& cliOpt, const char* transportName) {
 void runAdbSetup(bool launchApp) {
     char cmd[128];
     std::snprintf(cmd, sizeof(cmd), "adb reverse tcp:%u tcp:%u >nul 2>&1", proto::kPort, proto::kPort);
-    system(cmd);
-    if (launchApp) system("adb shell am start -n app.tabula/.MainActivity >nul 2>&1");
+    runQuiet(cmd);
+    if (launchApp) runQuiet("adb shell am start -n app.tabula/.MainActivity >nul 2>&1");
 }
 
 void usage() {
@@ -791,19 +791,15 @@ std::atomic<bool> g_serviceDone{false};
 // and bring the app to the front. Done once per connection, so a screen the user turns off stays off.
 void startAppOnDevice() {
     ensureAppOnDevice(g_reinstallApp.exchange(false));
-    system("adb shell input keyevent KEYCODE_WAKEUP >nul 2>&1");
-    system("adb shell wm dismiss-keyguard >nul 2>&1");  // works when there's no PIN/pattern
-    system("adb shell am start -n app.tabula/.MainActivity >nul 2>&1");
+    runQuiet("adb shell input keyevent KEYCODE_WAKEUP >nul 2>&1");
+    runQuiet("adb shell wm dismiss-keyguard >nul 2>&1");  // works when there's no PIN/pattern
+    runQuiet("adb shell am start -n app.tabula/.MainActivity >nul 2>&1");
 }
 
 // True when adb sees a device (so installing the app makes sense).
 bool runCaptureState() {
     std::string out;
-    if (FILE* p = _popen("adb get-state 2>nul", "r")) {
-        char buf[64];
-        while (fgets(buf, sizeof(buf), p)) out += buf;
-        _pclose(p);
-    }
+    runQuiet("adb get-state 2>nul", &out);
     return out.find("device") != std::string::npos;
 }
 
@@ -823,14 +819,16 @@ void serviceLoop(Options opt, SOCKET ls) {
             if (serial.empty() && opt.adb) {
                 // With several devices attached, adb needs to be told which one: take the first.
                 std::vector<std::string> serials;
-                if (FILE* p = _popen("adb devices 2>nul", "r")) {
-                    char line[256];
-                    while (fgets(line, sizeof(line), p)) {
-                        char sr[128], state[64];
-                        if (std::sscanf(line, "%127s %63s", sr, state) == 2 && std::strcmp(state, "device") == 0)
-                            serials.push_back(sr);
-                    }
-                    _pclose(p);
+                std::string list;
+                runQuiet("adb devices 2>nul", &list);
+                size_t pos = 0;
+                while (pos < list.size()) {
+                    size_t eol = list.find('\n', pos);
+                    std::string line = list.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+                    pos = eol == std::string::npos ? list.size() : eol + 1;
+                    char sr[128], state[64];
+                    if (std::sscanf(line.c_str(), "%127s %63s", sr, state) == 2 && std::strcmp(state, "device") == 0)
+                        serials.push_back(sr);
                 }
                 if (serials.size() > 1) {
                     LOG("%zu devices attached; using %s (pick another in the Device menu)", serials.size(),
@@ -862,7 +860,7 @@ void serviceLoop(Options opt, SOCKET ls) {
             applySettings();
             tryUsb = opt.adb && opt.transport != Options::Transport::Adb;
             appLaunched = false;
-            if (reverseActive) system("adb reverse --remove-all >nul 2>&1");
+            if (reverseActive) runQuiet("adb reverse --remove-all >nul 2>&1");
             reverseActive = false;
             LOG("settings changed: restarting");
         }
@@ -870,7 +868,7 @@ void serviceLoop(Options opt, SOCKET ls) {
             UsbLink link = setupUsbLink();
             if (link.result == UsbLink::Ok) {
                 if (reverseActive) {  // keep the app from also connecting through the tunnel
-                    system("adb reverse --remove-all >nul 2>&1");
+                    runQuiet("adb reverse --remove-all >nul 2>&1");
                     reverseActive = false;
                 }
                 if (!appLaunched) {

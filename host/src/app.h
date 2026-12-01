@@ -37,6 +37,10 @@ struct PcSettings {
 bool startWithWindows();
 void setStartWithWindows(bool on);
 
+// Runs a command line (through cmd.exe, so redirections work) without any window. Returns the exit code, or -1
+// if it couldn't start. If out is given, it receives stdout and stderr.
+int runQuiet(const std::string& cmd, std::string* out = nullptr);
+
 std::wstring appDataDir(bool local);  // %APPDATA%\Tabula or %LOCALAPPDATA%\Tabula (created)
 std::wstring logPath();
 std::string utf8(const std::wstring& w);

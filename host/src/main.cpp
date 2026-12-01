@@ -808,9 +808,32 @@ bool runCaptureState() {
     return out.find("device") != std::string::npos;
 }
 
+// Serials of the devices adb can talk to right now.
+std::vector<std::string> adbSerials() {
+    std::vector<std::string> serials;
+    std::string list;
+    runQuiet("adb devices 2>nul", &list);
+    size_t pos = 0;
+    while (pos < list.size()) {
+        size_t eol = list.find('\n', pos);
+        std::string line = list.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+        pos = eol == std::string::npos ? list.size() : eol + 1;
+        char sr[128], state[64];
+        if (std::sscanf(line.c_str(), "%127s %63s", sr, state) == 2 && std::strcmp(state, "device") == 0)
+            serials.push_back(sr);
+    }
+    return serials;
+}
+
 // The streaming service: finds the device, connects (USB network or adb tunnel) and runs sessions until quit.
 void serviceLoop(Options opt, SOCKET ls) {
     const Options cli = opt;
+    // "First connected device" (no serial chosen in the tray): the device picked automatically. It stays pinned
+    // while it's attached, so plugging in a second device doesn't leave adb unsure which one is meant
+    // ("more than one device") or steal the session from the first.
+    bool autoPick = false;
+    std::string autoSerial;
+    int64_t missingSince = 0;
     // PC settings from the tray (settings.ini); options given on the command line win.
     auto applySettings = [&]() {
         PcSettings ps = PcSettings::load();
@@ -819,32 +842,40 @@ void serviceLoop(Options opt, SOCKET ls) {
             opt.transport = ps.transport == PcSettings::Transport::Usb   ? Options::Transport::Usb
                             : ps.transport == PcSettings::Transport::Adb ? Options::Transport::Adb
                                                                          : Options::Transport::Auto;
-        if (!cli.serialSet) {
-            std::string serial = ps.serial;
-            if (serial.empty() && opt.adb) {
-                // With several devices attached, adb needs to be told which one: take the first.
-                std::vector<std::string> serials;
-                std::string list;
-                runQuiet("adb devices 2>nul", &list);
-                size_t pos = 0;
-                while (pos < list.size()) {
-                    size_t eol = list.find('\n', pos);
-                    std::string line = list.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
-                    pos = eol == std::string::npos ? list.size() : eol + 1;
-                    char sr[128], state[64];
-                    if (std::sscanf(line.c_str(), "%127s %63s", sr, state) == 2 && std::strcmp(state, "device") == 0)
-                        serials.push_back(sr);
-                }
-                if (serials.size() > 1) {
-                    LOG("%zu devices attached; using %s (pick another in the Device menu)", serials.size(),
-                        serials[0].c_str());
-                    serial = serials[0];
-                }
+        autoPick = !cli.serialSet && ps.serial.empty() && opt.adb;
+        autoSerial.clear();
+        missingSince = 0;
+        if (!cli.serialSet) _putenv_s("ANDROID_SERIAL", ps.serial.c_str());  // empty = unset
+    };
+    // Returns true when the automatically picked device changed (the caller then starts over with it).
+    auto pickDevice = [&]() -> bool {
+        if (!autoPick) return false;
+        auto serials = adbSerials();
+        for (const auto& s : serials)
+            if (s == autoSerial) {
+                missingSince = 0;
+                return false;  // still attached: keep it
             }
-            _putenv_s("ANDROID_SERIAL", serial.c_str());  // empty = unset: adb uses the only device
+        // Gone for a moment (switching a rooted tablet to USB networking drops adb for a few seconds, and so does
+        // a replug): give it a while before moving on to another device.
+        if (!autoSerial.empty()) {
+            if (!missingSince) missingSince = nowUs();
+            if (nowUs() - missingSince < 15000000) return false;
         }
+        missingSince = 0;
+        std::string next = serials.empty() ? std::string() : serials[0];
+        if (next == autoSerial) return false;
+        if (!next.empty())
+            LOG(serials.size() > 1 ? "%zu devices attached; using %s (pick another in the Device menu)"
+                                   : "%zu device attached: %s",
+                serials.size(), next.c_str());
+        autoSerial = next;
+        // Even with one device it's named explicitly, so a second one plugged in later can't confuse adb.
+        _putenv_s("ANDROID_SERIAL", autoSerial.c_str());
+        return true;
     };
     applySettings();
+    pickDevice();
     setStatus("Waiting for a device...");
 
     auto tune = [](SOCKET s) {
@@ -868,6 +899,12 @@ void serviceLoop(Options opt, SOCKET ls) {
             if (reverseActive) runQuiet("adb reverse --remove-all >nul 2>&1");
             reverseActive = false;
             LOG("settings changed: restarting");
+        }
+        if (pickDevice()) {
+            // A different device than before (or the first one appearing): set it up from scratch.
+            tryUsb = opt.adb && opt.transport != Options::Transport::Adb;
+            appLaunched = false;
+            reverseActive = false;
         }
         if (tryUsb) {
             UsbLink link = setupUsbLink();

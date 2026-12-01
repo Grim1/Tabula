@@ -18,7 +18,7 @@ add_executable(tabula WIN32
     src/nvenc_encoder.cpp
     res/tabula.rc
 )
-target_compile_definitions(tabula PRIVATE TABULA_VERSION="0.2.2" UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS)
+target_compile_definitions(tabula PRIVATE TABULA_VERSION="0.2.3" UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS)
 target_compile_options(tabula PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W3 /permissive- /utf-8>)
 target_link_options(tabula PRIVATE /ENTRY:mainCRTStartup)  # keep main() with the WIN32 subsystem
 target_link_libraries(tabula PRIVATE dwmapi gdi32 iphlpapi shell32 advapi32

@@ -4,7 +4,7 @@
 # store, Android Studio's JDK, the Android SDK (platform-tools) and Inno Setup.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$version = '0.2.2'
+$version = '0.2.3'
 
 function Step($text) { Write-Host "`n== $text" -ForegroundColor Cyan }
 

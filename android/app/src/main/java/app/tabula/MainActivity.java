@@ -115,9 +115,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
 
     private View inputView;
 
-    // Input is taken at the Activity level so overlay views can never swallow it.
+    // While streaming, input is taken at the Activity level so overlay views can never swallow it. While idle
+    // (waiting for the PC) touches go to the views as usual, or the Settings button could never be tapped.
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
+        StreamClient c = client;
+        if (c == null || !c.isConnected()) return super.dispatchTouchEvent(ev);
         onMotion(inputView, ev);
         return true;
     }

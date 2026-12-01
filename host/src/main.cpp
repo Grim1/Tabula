@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <deque>
+#include <map>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -234,6 +235,9 @@ void runMotionTest(RECT r, int seconds, std::atomic<bool>& running) {
 
 // ---- TD_INK_TEST=<seconds>: a minimal drawing app covering only the streamed monitor. It paints every pen
 // contact immediately, so the host can time "pen injected -> frame with the ink presented".
+// When a pen touches down it also paints a big block, and g_inkPaintUs records when: the first frame Windows
+// presents after that is marked for the tablet, which times pen touchdown -> that frame on its screen.
+std::atomic<int64_t> g_inkPaintUs{0};
 LRESULT CALLBACK inkProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_POINTERDOWN || m == WM_POINTERUPDATE) {
         UINT32 id = GET_POINTERID_WPARAM(w);
@@ -244,6 +248,14 @@ LRESULT CALLBACK inkProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             HDC dc = GetDC(h);
             SelectObject(dc, GetStockObject(BLACK_BRUSH));
             Ellipse(dc, pt.x - 4, pt.y - 4, pt.x + 4, pt.y + 4);
+            if (m == WM_POINTERDOWN) {
+                static bool dark = false;
+                dark = !dark;
+                RECT block{0, 0, 200, 200};
+                FillRect(dc, &block, (HBRUSH)GetStockObject(dark ? BLACK_BRUSH : GRAY_BRUSH));
+                GdiFlush();
+                g_inkPaintUs = nowUs();
+            }
             ReleaseDC(h, dc);
         }
         return 0;
@@ -429,6 +441,9 @@ void runSession(SOCKET sock, const Options& cliOpt, const char* transportName) {
     static const bool inkTest = std::getenv("TD_INK_TEST") != nullptr;
     std::mutex penStatMu;
     std::vector<double> penInMs, inkMs;
+    // Ink test: tablet event time of the last pen touchdown whose ink hasn't been seen in a frame yet.
+    std::atomic<uint64_t> tapEventNs{0};
+    std::atomic<int64_t> lastPenUs{0};  // last pen message of any kind (hover too)
 
     // ---- receive thread: input injection, keyframe requests, ping
     static const bool debugInput = std::getenv("TD_DEBUG") != nullptr;
@@ -446,6 +461,7 @@ void runSession(SOCKET sock, const Options& cliOpt, const char* transportName) {
                                 m.pressure, m.tiltX, m.tiltY);
                         inj.pen(m);
                         penMsgs++;
+                        lastPenUs = nowUs();
                         if (m.action == 1 || m.action == 2) {  // contact: down / move
                             int64_t now = nowUs();
                             if (clockValid) {
@@ -454,6 +470,10 @@ void runSession(SOCKET sock, const Options& cliOpt, const char* transportName) {
                             }
                             int64_t zero = 0;
                             if (inkTest) inkPendingUs.compare_exchange_strong(zero, now);
+                            if (inkTest && m.action == 1) {
+                                g_inkPaintUs = 0;
+                                tapEventNs = m.timeNs;
+                            }
                         }
                     }
                     break;
@@ -525,6 +545,8 @@ void runSession(SOCKET sock, const Options& cliOpt, const char* transportName) {
         void add(double v) { sum += v; n++; if (v > max) max = v; }
         double avg() const { return n ? sum / n : 0; }
     } encMs, capMs;
+    std::map<int64_t, uint64_t> inkMarks;  // ink test: pts -> tablet event time of the touchdown it first shows
+    uint64_t inkMarkNext = 0;              // touchdown seen in a captured frame, attached to the next encode
     auto onOutput = [&](const uint8_t* data, size_t size, bool key, int64_t ptsUs) {
         int64_t t = nowUs();
         if (!submitted.empty()) {
@@ -533,9 +555,17 @@ void runSession(SOCKET sock, const Options& cliOpt, const char* transportName) {
         }
         capMs.add((t - ptsUs) / 1000.0);
 #pragma pack(push, 1)
-        struct { uint8_t flags; int64_t pts; } vh{(uint8_t)(key ? proto::VF_KEY : 0), ptsUs};
+        struct { uint8_t flags; int64_t pts; uint64_t tapNs; } vh{(uint8_t)(key ? proto::VF_KEY : 0), ptsUs, 0};
 #pragma pack(pop)
-        if (!conn.send(proto::H_VIDEO, &vh, sizeof(vh), data, (uint32_t)size)) running = false;
+        size_t hdr = 9;
+        auto mark = inkMarks.find(ptsUs);
+        if (mark != inkMarks.end()) {  // ink test only: this frame first shows a pen touchdown
+            vh.flags |= proto::VF_INK_MARK;
+            vh.tapNs = mark->second;
+            hdr = sizeof(vh);
+            inkMarks.erase(mark);
+        }
+        if (!conn.send(proto::H_VIDEO, &vh, (uint32_t)hdr, data, (uint32_t)size)) running = false;
         bytesOut += size;
         framesOut++;
     };
@@ -545,6 +575,9 @@ void runSession(SOCKET sock, const Options& cliOpt, const char* transportName) {
     // at the target rate. The capture texture always holds the newest image, so a capped frame is never stale.
     const int64_t periodUs = 1000000 / std::max(ec.fps, 1);
     int64_t lastEncodeUs = 0;
+    bool lastWasKeepAlive = false;
+    // Keep the video going this long after the last pen event (hover included, so it's running before a touch).
+    constexpr int64_t kPenKeepAliveUs = 1000000;
     bool pending = false;
     ID3D11Texture2D* lastSurface = nullptr;
     int64_t lastImageUs = 0;
@@ -558,7 +591,9 @@ void runSession(SOCKET sock, const Options& cliOpt, const char* transportName) {
         bool image = false;
         CursorUpdate cu;
         UINT waitMs = 16;
-        if (pending) {
+        static const bool noKeepAlive = std::getenv("TD_NO_KEEPALIVE") != nullptr;  // for A/B measurements
+        const bool penActive = !noKeepAlive && nowUs() - lastPenUs.load() < kPenKeepAliveUs;
+        if (pending || (penActive && lastSurface)) {
             int64_t due = lastEncodeUs + periodUs - nowUs();
             waitMs = due > 1000 ? (UINT)(due / 1000) : 0;
         }
@@ -599,6 +634,11 @@ void runSession(SOCKET sock, const Options& cliOpt, const char* transportName) {
         const int64_t now = nowUs();
         if (image) pending = true;
         if (image && inkTest) {
+            int64_t painted = g_inkPaintUs.load();
+            if (painted && cap.lastPresentUs() > painted && tapEventNs.load()) {
+                inkMarkNext = tapEventNs.exchange(0);
+                g_inkPaintUs = 0;
+            }
             int64_t since = inkPendingUs.load();
             if (since && cap.lastPresentUs() > since) {
                 std::lock_guard<std::mutex> lk(penStatMu);
@@ -606,18 +646,33 @@ void runSession(SOCKET sock, const Options& cliOpt, const char* transportName) {
                 inkPendingUs = 0;
             }
         }
-        if (pending && now - lastEncodeUs >= periodUs - 500) {
+        // After a keep-alive repeat a new image goes out at once instead of waiting a whole period behind it.
+        if (pending && now - lastEncodeUs >= (lastWasKeepAlive ? 1500 : periodUs - 500)) {
             pending = false;
             lastEncodeUs = now;
+            lastWasKeepAlive = false;
             ID3D11Texture2D* surf = enc.nextSurface();
             if (!conv.convert(cap.frame(), surf)) break;
             int64_t pts = std::max(cap.lastPresentUs() ? cap.lastPresentUs() : now, lastPts + 1);
             lastPts = pts;
+            if (inkMarkNext) {
+                inkMarks[pts] = inkMarkNext;
+                inkMarkNext = 0;
+            }
             submitted.push_back(nowUs());
             if (!enc.encode(surf, pts, keyRequest.exchange(false))) break;
             lastSurface = surf;
             lastImageUs = now;
             refines = 0;
+        } else if (!pending && lastSurface && penActive && now - lastEncodeUs >= periodUs - 500) {
+            // Pen in use, screen unchanged: repeat the last frame (a few hundred bytes) every refresh. With no new
+            // video the tablet's compositor goes idle, and the next frame then takes ~15 ms instead of ~7 to show.
+            int64_t pts = std::max(now, lastPts + 1);
+            lastPts = pts;
+            submitted.push_back(nowUs());
+            if (!enc.encode(lastSurface, pts, keyRequest.exchange(false))) break;
+            lastEncodeUs = now;
+            lastWasKeepAlive = true;
         } else if (!pending && lastSurface && (keyRequest || (refines < 3 && now - lastImageUs > 100000LL * (refines + 1)))) {
             // Screen is static: re-encode the last frame a few times so CBR can sharpen it,
             // or answer a keyframe request.

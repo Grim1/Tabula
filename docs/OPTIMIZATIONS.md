@@ -16,6 +16,7 @@ the worst frame around 25 ms.
 | **Driver paces the virtual monitor** to its refresh rate | ~0.5 ms; mainly stops Windows composing frames nobody sees. |
 | **Hardware cursor** in the driver; the device draws the cursor | The cursor moves with ~3 ms latency instead of ~20 ms, and no longer forces video frames. |
 | **Ink preview** (optional) | Draws fresh strokes locally. Off by default: over USB the stream is fast enough that it adds little, and it can't match the app's brush. |
+| **Keep the video going while the pen is in use** | Measured pen to on screen (below): when nothing on the PC changes, no video reaches the tablet, its compositor goes idle, and the first frame with new ink then took ~17 ms from decoded to on screen instead of ~6. While any pen event (hover included) arrived in the last second, the host now repeats the last frame every refresh (a few hundred bytes, ~0.3 Mbit/s), and a new image goes out right after a repeat instead of waiting a period. Pen to on screen ~37 → ~25 ms. |
 | **60 Hz option** | Halves the work and data for weaker PCs, the adb tunnel or battery; costs ~3 ms plus a longer display wait. |
 
 ## Considered, not done
@@ -29,3 +30,5 @@ the worst frame around 25 ms.
 | **Encode only dirty rectangles** | Hardware encoders encode whole frames; unchanged areas already cost almost nothing, and a still screen isn't sent at all. |
 | **Shave the display step on the device** (frame timing APIs) | Android adds up to one refresh between decoded and on screen. Gains vary by device and can't be verified without a high-speed camera. |
 | **NVENC quality/speed preset** (`TD_SPEED`) | Measured: no difference. NVENC's fastest preset (P1) is used. |
+| **Faster decoding on the device** | Measured on the Tab S8+ (Qualcomm): `KEY_OPERATING_RATE` saves ~2 ms and the `vendor.qti-ext-dec-*` keys ~0.7 ms (both used); realtime priority and `KEY_LOW_LATENCY` change nothing on top; the separate `c2.qti.hevc.decoder.low_latency` decodes exactly as fast. Block-model input (`LinearBlock`) made the decoder fail every frame. `queueInputBuffer` itself takes ~1.4 ms whatever the frame size. Half resolution only saves ~1.3 ms. |
+| **Time sends to the device's refresh** | The device reported when frames finished decoding relative to its refresh and the host shifted its encode schedule. ~0.5 ms, within run-to-run noise; aiming closer than ~2 ms before the refresh made frames miss it. The display driver can't help either: Windows composes the virtual monitor on its own (up to ~220 fps) whatever the driver's pacing. |

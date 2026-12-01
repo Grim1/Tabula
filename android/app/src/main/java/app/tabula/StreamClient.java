@@ -76,6 +76,9 @@ final class StreamClient {
     // measured: it is "decoded" plus at most one display refresh.
     private final Stat arriveMs = new Stat(), decodedMs = new Stat();
     private volatile int inputDrops;
+    static final int VF_INK_MARK = 0x10;
+    /** Host ink test: pts of marked frames -> tablet event time of the pen touchdown they first show. */
+    private final java.util.concurrent.ConcurrentHashMap<Long, Long> inkTaps = new java.util.concurrent.ConcurrentHashMap<>();
     private long lastArrivalNs, lastPtsUs;
 
     /** Collects samples; reset when reported. */
@@ -329,7 +332,12 @@ final class StreamClient {
                     }
                     lastArrivalNs = nowNs;
                     lastPtsUs = ptsUs;
-                    feedDecoder(buf, 9, len - 9, flags, ptsUs);
+                    int vhdr = 9;
+                    if ((flags & VF_INK_MARK) != 0) {  // host ink test: this frame first shows a pen touchdown
+                        inkTaps.put(ptsUs, b.getLong());
+                        vhdr = 17;
+                    }
+                    feedDecoder(buf, vhdr, len - vhdr, flags, ptsUs);
                     break;
                 }
                 case H_CURSOR_POS: {
@@ -427,9 +435,14 @@ final class StreamClient {
             @Override public void onOutputBufferAvailable(MediaCodec c, int idx, MediaCodec.BufferInfo info) {
                 if (c != decoder) return;
                 if (clockValid) decodedMs.add(sinceHostPresentMs(System.nanoTime(), info.presentationTimeUs));
+                Long tapNs = inkTaps.isEmpty() ? null : inkTaps.remove(info.presentationTimeUs);
                 try {
                     c.releaseOutputBuffer(idx, true);  // render now; no pacing on our side
                     framesRendered++;
+                    // Host ink test: pen touchdown event -> the frame showing it handed to the display. Paired with
+                    // SurfaceFlinger's present times (dumpsys SurfaceFlinger --latency) for pen -> on screen.
+                    if (tapNs != null)
+                        Log.i("TabulaInk", "tap " + tapNs + " released " + System.nanoTime());
                 } catch (IllegalStateException ignored) { }
             }
             @Override public void onError(MediaCodec c, MediaCodec.CodecException e) {

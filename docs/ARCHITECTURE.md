@@ -113,4 +113,15 @@ Pen to ink (`TD_INK_TEST`, strokes simulated with `adb shell input stylus swipe`
 injected → frame with the ink presented 2.1 ms, presented → decoded 15.2 ms; **~20 ms** pen to decoded ink, plus
 the display refresh, the drawing app's own rendering and the S Pen digitiser.
 
+**Pen to on screen** (with `TD_INK_TEST`): on each pen touchdown the test window also paints a block, and the
+first frame Windows presents after it is marked (video flag `0x10`, carrying the touchdown's tablet event time).
+The app logs `TabulaInk: tap <event ns> released <ns>` when that frame goes to the display, and
+`dumpsys SurfaceFlinger --latency '<SurfaceView BLAST layer>'` gives when it was actually on screen. Taps come
+from `adb shell input stylus tap` at random intervals. Tab S8+, 120 Hz, 30 taps per run:
+
+| | pen → decoded | decoded → on screen | pen → on screen |
+|---|---|---|---|
+| video idle between taps (`TD_NO_KEEPALIVE=1`) | ~19.5 | ~17.5 | **~37** |
+| video kept alive while the pen is in use | ~19.5 | ~6 | **~25** |
+
 What the measurements showed along the way is in [OPTIMIZATIONS.md](OPTIMIZATIONS.md).

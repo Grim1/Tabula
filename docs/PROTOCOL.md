@@ -17,7 +17,7 @@ All integers and floats are little-endian.
 | type | name         | payload |
 |------|--------------|---------|
 | 0x01 | CONFIG       | `u32 width, u32 height, u32 codec` (0 = H.264, 1 = HEVC). Sent before the first video frame; tablet (re)creates its decoder. |
-| 0x02 | VIDEO        | `u8 flags` (1 = keyframe, 2 = codec config), `i64 ptsUs` (host clock in µs when Windows presented the frame), then one Annex-B access unit. |
+| 0x02 | VIDEO        | `u8 flags` (1 = keyframe, 2 = codec config, 0x10 = ink-test mark), `i64 ptsUs` (host clock in µs when Windows presented the frame), with flag 0x10 a `u64` tablet event time of the pen touchdown this frame first shows (only sent with `TD_INK_TEST`), then one Annex-B access unit. |
 | 0x03 | CURSOR_POS   | `i32 x, i32 y, u8 visible` — position of the cursor hotspot in video pixels. |
 | 0x04 | CURSOR_SHAPE | `i32 w, i32 h, i32 hotX, i32 hotY`, then `w*h` pixels as 32-bit ARGB (`0xAARRGGBB`, unpremultiplied). |
 | 0x05 | PONG         | `u64` echoed from PING, then `i64` host time in µs (same clock as video `ptsUs`). |

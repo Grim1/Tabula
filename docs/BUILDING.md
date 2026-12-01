@@ -47,9 +47,10 @@ pwsh -File installer\build.ps1
 ```
 
 This builds the host, builds and signs the driver, builds the release app, stages everything and writes
-`installer\Output\Tabula-Setup-<version>.exe`. The version is set in `installer\build.ps1`,
-`host\CMakeLists.txt` (`TABULA_VERSION`) and `android\app\build.gradle` (`versionName`, plus `versionCode`).
-Keep them the same: the host updates the app on devices when its version differs.
+`installer\Output\Tabula-Setup-<version>.exe`. The version is set in two places: `host\CMakeLists.txt`
+(`project(tabula VERSION x.y.z)`, used by the program, its file version info and the installer) and
+`android\app\build.gradle` (`versionName`, plus a higher `versionCode`). `build.ps1` stops if they differ: the
+host updates the app on devices whenever its version differs.
 
 ## Building the parts separately (development)
 

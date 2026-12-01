@@ -64,6 +64,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // Pen and touch go straight to the socket from the UI thread (StreamClient.sendInput): allow that.
+        android.os.StrictMode.setThreadPolicy(new android.os.StrictMode.ThreadPolicy.Builder(android.os.StrictMode.getThreadPolicy()).permitNetwork().build());
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         WindowManager.LayoutParams lp = getWindow().getAttributes();
         lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
@@ -376,7 +378,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
                 ev.getAxisValue(MotionEvent.AXIS_TILT, p),
                 ev.getAxisValue(MotionEvent.AXIS_ORIENTATION, p),
                 ev.getEventTimeNanos());
-        client.send(b.array());
+        client.sendInput(b.array());
     }
 
     private void sendSinglePen(int action, int buttons, float x, float y, float p, float tilt, float orient,
@@ -385,7 +387,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
         if (c == null) return;
         ByteBuffer b = ByteBuffer.allocate(5 + PEN_MSG_LEN).order(java.nio.ByteOrder.LITTLE_ENDIAN);
         putPen(b, action, buttons, x, y, p, tilt, orient, tNs);
-        c.send(b.array());
+        c.sendInput(b.array());
     }
 
     /**
@@ -458,7 +460,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
         byte[] out = new byte[5 + payload];
         System.arraycopy(b.array(), 0, out, 0, out.length);
         StreamClient c = client;
-        if (c != null) c.send(out);
+        if (c != null) c.sendInput(out);
     }
 
     private static float clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }

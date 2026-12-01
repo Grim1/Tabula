@@ -141,6 +141,13 @@ bool NvEncoder::init(ID3D11Device* dev, const EncoderConfig& cfg) {
     ip.frameRateDen = 1;
     ip.enablePTD = 1;
     ip.enableEncodeAsync = 0;  // synchronous: one frame in, its bitstream out
+    // Split-frame encoding: GPUs with several NVENC engines encode strips of one frame in parallel. The driver's
+    // default only does that at 4K-ish sizes; forced, 2800x1752 HEVC on an RTX 5070 Ti goes 2.9 -> 2.0 ms per
+    // frame. HEVC/AV1 only; with one engine it quietly stays one strip. TD_SPLIT=0 turns it off (A/B tests).
+    const char* splitEnv = std::getenv("TD_SPLIT");
+    ip.splitEncodeMode = (splitEnv && atoi(splitEnv) == 0) ? NV_ENC_SPLIT_DISABLE_MODE
+                         : cfg.hevc                          ? NV_ENC_SPLIT_AUTO_FORCED_MODE
+                                                              : NV_ENC_SPLIT_AUTO_MODE;
     ip.encodeConfig = &ec;
     NV_CHECK(p_->fn.nvEncInitializeEncoder(p_->enc, &ip));
 

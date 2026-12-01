@@ -4,7 +4,12 @@
 # store, Android Studio's JDK, the Android SDK (platform-tools) and Inno Setup.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$version = '0.2.4'
+# The version comes from host\CMakeLists.txt (project(tabula VERSION x.y.z)); the Android app has its own in
+# android\app\build.gradle (versionName, versionCode), which must match it.
+$version = [regex]::Match((Get-Content "$root\host\CMakeLists.txt" -Raw), 'project\(tabula VERSION ([0-9.]+)').Groups[1].Value
+if (-not $version) { throw 'version not found in host\CMakeLists.txt' }
+$gradle = Get-Content "$root\android\app\build.gradle" -Raw
+if ($gradle -notmatch "versionName = '$([regex]::Escape($version))'") { throw "android\app\build.gradle versionName isn't $version" }
 
 function Step($text) { Write-Host "`n== $text" -ForegroundColor Cyan }
 

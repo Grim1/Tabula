@@ -123,5 +123,9 @@ from `adb shell input stylus tap` at random intervals. Tab S8+, 120 Hz, 30 taps 
 |---|---|---|---|
 | video idle between taps (`TD_NO_KEEPALIVE=1`) | ~19.5 | ~17.5 | **~37** |
 | video kept alive while the pen is in use | ~19.5 | ~6 | **~25** |
+| + pen written straight to the socket, split-frame encoding | ~17 | ~6 | **~23.5** |
+
+Runs differ by about 1 ms on their own. The first tap after a long pause is slower (~40 ms), because the video is
+only kept alive once pen events arrive; with a real S Pen, hovering starts it before the pen touches.
 
 What the measurements showed along the way is in [OPTIMIZATIONS.md](OPTIMIZATIONS.md).

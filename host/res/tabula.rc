@@ -4,8 +4,9 @@
 1 ICON "tabula.ico"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+// Numbers and string come from the CMake project version.
+FILEVERSION TABULA_VER_MAJOR,TABULA_VER_MINOR,TABULA_VER_PATCH,0
+PRODUCTVERSION TABULA_VER_MAJOR,TABULA_VER_MINOR,TABULA_VER_PATCH,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -15,8 +16,8 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "Tabula - Android tablet as a PC screen and pen tablet"
             VALUE "ProductName", "Tabula"
-            VALUE "FileVersion", "0.2"
-            VALUE "ProductVersion", "0.2"
+            VALUE "FileVersion", TABULA_VERSION
+            VALUE "ProductVersion", TABULA_VERSION
             VALUE "OriginalFilename", "tabula.exe"
         END
     END

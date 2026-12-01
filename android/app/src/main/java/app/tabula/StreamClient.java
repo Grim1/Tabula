@@ -177,6 +177,29 @@ final class StreamClient {
         if (connected) outQueue.offer(msg);
     }
 
+    /**
+     * Pen and touch: written to the socket right here on the input thread. Handing them to the writer thread cost
+     * ~1.2 ms per event (measured on the Tab S8+); the messages are tiny, so the write itself doesn't block.
+     */
+    void sendInput(byte[] msg) {
+        OutputStream os = out;
+        if (os == null || !connected) {
+            send(msg);
+            return;
+        }
+        try {
+            synchronized (writeLock) {
+                os.write(msg);
+                os.flush();
+            }
+        } catch (IOException e) {
+            Log.i(TAG, "input write: " + e);
+            closeSocket();
+        }
+    }
+    private final Object writeLock = new Object();
+    private volatile OutputStream out;
+
     /** Allocates a message with its 5-byte header filled in; payload starts at position 5. */
     static ByteBuffer newMessage(int type, int payloadLen) {
         ByteBuffer b = ByteBuffer.allocate(5 + payloadLen).order(ByteOrder.LITTLE_ENDIAN);
@@ -254,18 +277,23 @@ final class StreamClient {
     private void writerLoop(Socket s) {
         try {
             OutputStream os = new BufferedOutputStream(s.getOutputStream(), 64 << 10);
+            out = os;
             while (running && connected) {
                 byte[] m = outQueue.take();
-                os.write(m);
-                // Coalesce whatever else is already queued into the same write.
-                byte[] more;
-                while ((more = outQueue.poll()) != null) os.write(more);
-                os.flush();
+                synchronized (writeLock) {
+                    os.write(m);
+                    // Coalesce whatever else is already queued into the same write.
+                    byte[] more;
+                    while ((more = outQueue.poll()) != null) os.write(more);
+                    os.flush();
+                }
             }
         } catch (InterruptedException ignored) {
         } catch (IOException e) {
             Log.i(TAG, "writer: " + e);
             closeSocket();
+        } finally {
+            out = null;
         }
     }
 

@@ -23,8 +23,8 @@ desktop. It was built for a Samsung Galaxy Tab S8+ with its S Pen and works with
 * **Pen input as a real Windows pen.** Pressure, tilt, the side button (right-click) and the eraser work in drawing
   and note apps (Krita, Photoshop, OneNote, Paint, ...). Fingers work as Windows touch input, and palms are ignored
   while the pen is near the screen.
-* **Low latency.** About 18 ms from Windows drawing a frame until the tablet has decoded it, about 25–30 ms from pen
-  to ink on screen. See [how it works](docs/ARCHITECTURE.md) for the measurements.
+* **Low latency.** About 25 ms from the pen touching the tablet to the ink on its screen (measured on a Galaxy Tab
+  S8+ at 120 Hz, plus your drawing app's own time). See [how it works](docs/ARCHITECTURE.md#measurements).
 * **Starts by itself.** Plug the tablet in: Tabula opens the app on it, wakes the screen and connects. Unplug it and
   the extra monitor disappears.
 

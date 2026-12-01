@@ -347,14 +347,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
     }
 
     /**
-     * Android gives tilt as the angle from the screen normal plus an orientation (direction the pen
-     * leans, 0 = toward the top of the screen, +pi/2 = right). Windows wants separate X/Y tilt angles.
+     * Android gives tilt as the angle from the screen normal plus an orientation. Windows wants separate
+     * X/Y tilt angles, positive when the top of the pen leans right (X) or toward the user (Y).
+     * Verified on a Galaxy Tab S8+ with a right-handed grip (Krita tablet tester): the orientation
+     * points opposite to the pen's top, so both components are negated relative to the naive formula.
      */
     private static void putPen(ByteBuffer b, int action, int buttons, float x, float y, float pressure,
                                float tilt, float orient, long tNs) {
         double t = Math.tan(Math.min(Math.abs(tilt), 1.53));
-        float tx = (float) Math.toDegrees(Math.atan(Math.sin(orient) * t));
-        float ty = (float) Math.toDegrees(Math.atan(-Math.cos(orient) * t));
+        float tx = (float) Math.toDegrees(Math.atan(-Math.sin(orient) * t));
+        float ty = (float) Math.toDegrees(Math.atan(Math.cos(orient) * t));
         b.put((byte) StreamClient.C_PEN).putInt(PEN_MSG_LEN);
         b.put((byte) action).put((byte) buttons);
         b.putFloat(clamp01(x)).putFloat(clamp01(y)).putFloat(clamp01(pressure));

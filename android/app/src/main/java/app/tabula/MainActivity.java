@@ -47,10 +47,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private boolean penInRange;
+    /** True between a pen touchdown sent to the PC and its lift, so a lost lift can be detected and sent. */
+    private boolean penDown;
     private long penLeftAt;
     private float lastPenX, lastPenY;
     private final Runnable penLeave = () -> {
         penInRange = false;
+        penDown = false; // the PC lifts a pen that is still down when it leaves
         penLeftAt = SystemClock.uptimeMillis();
         sendSinglePen(PEN_LEAVE, 0, lastPenX, lastPenY, 0, 0, 0, 0, System.nanoTime());
     };
@@ -259,19 +262,34 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
 
     // ------------------------------------------------------------------ input
 
+    /**
+     * One MotionEvent can carry the pen and fingers (e.g. a resting palm) at once, so the pen is found by tool
+     * type rather than assumed to be pointer 0, and fingers are handled separately from the same event.
+     */
     private void onMotion(View v, MotionEvent ev) {
         StreamClient c = client;
         if (c == null || !c.isConnected()) return;
-        int tool = ev.getToolType(ev.getActionIndex());
-        if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) {
-            onPen(v, ev);
-        } else if (tool == MotionEvent.TOOL_TYPE_FINGER && !settings.penOnly()) {
-            onTouch(v, ev);
+        int pen = -1;
+        boolean fingers = false;
+        for (int i = 0; i < ev.getPointerCount(); i++) {
+            int tool = ev.getToolType(i);
+            if (pen < 0 && (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER)) pen = i;
+            else if (tool == MotionEvent.TOOL_TYPE_FINGER) fingers = true;
         }
+        if (pen >= 0) {
+            onPen(v, ev, pen);
+        } else if (penDown) {
+            // The pen is no longer part of the gesture but its lift never arrived: release it.
+            penDown = false;
+            ink.endStroke();
+            sendSinglePen(PEN_UP, 0, lastPenX, lastPenY, 0, 0, 0, 0, System.nanoTime());
+        }
+        if (fingers && !settings.penOnly()) onTouch(v, ev);
     }
 
-    private void onPen(View v, MotionEvent ev) {
+    private void onPen(View v, MotionEvent ev, int p) {
         int action;
+        boolean penIsActor = ev.getActionIndex() == p;
         switch (ev.getActionMasked()) {
             case MotionEvent.ACTION_HOVER_ENTER:
             case MotionEvent.ACTION_HOVER_MOVE:
@@ -284,8 +302,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
             case MotionEvent.ACTION_DOWN:
                 action = PEN_DOWN;
                 break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                // Pen touching down while a finger/palm is already on the screen, or a finger joining the pen.
+                action = penIsActor || !penDown ? PEN_DOWN : PEN_MOVE;
+                break;
             case MotionEvent.ACTION_MOVE:
-                action = PEN_MOVE;
+                action = penDown ? PEN_MOVE : PEN_DOWN;
+                break;
+            case MotionEvent.ACTION_POINTER_UP:
+                // Pen lifting while a finger/palm stays down (previously dropped, leaving the pen stuck down).
+                if (!penIsActor) {
+                    if (!penDown) return;
+                    action = PEN_MOVE;
+                } else {
+                    action = PEN_UP;
+                }
                 break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
@@ -294,6 +325,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
             default:
                 return;
         }
+        if (action == PEN_HOVER && penDown) {
+            // Hovering means the pen is off the glass; make sure the PC saw it lift.
+            sendSinglePen(PEN_UP, 0, lastPenX, lastPenY, 0, 0, 0, 0, System.nanoTime());
+            ink.endStroke();
+        }
+        penDown = action == PEN_DOWN || action == PEN_MOVE;
         ui.removeCallbacks(penLeave);
         if (!penInRange) {
             penInRange = true;
@@ -302,37 +339,39 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
 
         int buttons = 0;
         if ((ev.getButtonState() & MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) buttons |= PB_BARREL;
-        if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER) buttons |= PB_ERASER;
+        if (ev.getToolType(p) == MotionEvent.TOOL_TYPE_ERASER) buttons |= PB_ERASER;
 
         // Local ink preview: contact samples (incl. the batched history) drawn under the nib right away.
         boolean eraser = (buttons & PB_ERASER) != 0 || (buttons & PB_BARREL) != 0;
         if ((action == PEN_DOWN || action == PEN_MOVE) && !eraser) {
             for (int i = 0; i < ev.getHistorySize(); i++)
-                ink.add(ev.getHistoricalX(0, i), ev.getHistoricalY(0, i), ev.getHistoricalPressure(0, i),
+                ink.add(ev.getHistoricalX(p, i), ev.getHistoricalY(p, i), ev.getHistoricalPressure(p, i),
                         ev.getHistoricalEventTimeNanos(i));
-            ink.add(ev.getX(0), ev.getY(0), ev.getPressure(0), ev.getEventTimeNanos());
+            ink.add(ev.getX(p), ev.getY(p), ev.getPressure(p), ev.getEventTimeNanos());
             ink.frameUpdated();
         } else if (action == PEN_UP) {
             ink.endStroke();
         }
 
         float w = v.getWidth(), h = v.getHeight();
-        int hist = (action == PEN_HOVER || action == PEN_MOVE) ? ev.getHistorySize() : 0;
+        int am = ev.getActionMasked();
+        boolean useHistory = am == MotionEvent.ACTION_MOVE || am == MotionEvent.ACTION_HOVER_MOVE;
+        int hist = useHistory && (action == PEN_HOVER || action == PEN_MOVE) ? ev.getHistorySize() : 0;
         ByteBuffer b = ByteBuffer.allocate((hist + 1) * (5 + PEN_MSG_LEN)).order(java.nio.ByteOrder.LITTLE_ENDIAN);
         for (int i = 0; i < hist; i++) {
             putPen(b, action, buttons,
-                    ev.getHistoricalX(0, i) / w, ev.getHistoricalY(0, i) / h,
-                    ev.getHistoricalPressure(0, i),
-                    ev.getHistoricalAxisValue(MotionEvent.AXIS_TILT, 0, i),
-                    ev.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, 0, i),
+                    ev.getHistoricalX(p, i) / w, ev.getHistoricalY(p, i) / h,
+                    ev.getHistoricalPressure(p, i),
+                    ev.getHistoricalAxisValue(MotionEvent.AXIS_TILT, p, i),
+                    ev.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, p, i),
                     ev.getHistoricalEventTimeNanos(i));
         }
-        lastPenX = ev.getX(0) / w;
-        lastPenY = ev.getY(0) / h;
+        lastPenX = ev.getX(p) / w;
+        lastPenY = ev.getY(p) / h;
         putPen(b, action, buttons, lastPenX, lastPenY,
-                action == PEN_UP ? 0f : ev.getPressure(0),
-                ev.getAxisValue(MotionEvent.AXIS_TILT, 0),
-                ev.getAxisValue(MotionEvent.AXIS_ORIENTATION, 0),
+                action == PEN_UP ? 0f : ev.getPressure(p),
+                ev.getAxisValue(MotionEvent.AXIS_TILT, p),
+                ev.getAxisValue(MotionEvent.AXIS_ORIENTATION, p),
                 ev.getEventTimeNanos());
         client.send(b.array());
     }

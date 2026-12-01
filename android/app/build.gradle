@@ -10,8 +10,8 @@ android {
         applicationId = 'app.tabula'
         minSdk = 34
         targetSdk = 35
-        versionCode = 3
-        versionName = '0.2.1'
+        versionCode = 4
+        versionName = '0.2.2'
     }
 
     // Release signing key: android/release.jks + android/keystore.properties (both git-ignored, back them up).

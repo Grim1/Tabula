@@ -1,4 +1,4 @@
-// Wire protocol shared with the Android client. See PROTOCOL.md.
+// Wire protocol shared with the Android client. See docs/PROTOCOL.md.
 #pragma once
 #include <cstdint>
 

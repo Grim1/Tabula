@@ -25,7 +25,7 @@ import java.nio.ByteBuffer;
 
 public class MainActivity extends Activity implements SurfaceHolder.Callback, StreamClient.Listener {
 
-    // pen actions / buttons, see PROTOCOL.md
+    // pen actions / buttons, see docs/PROTOCOL.md
     private static final int PEN_HOVER = 0, PEN_DOWN = 1, PEN_MOVE = 2, PEN_UP = 3, PEN_LEAVE = 4;
     private static final int PB_BARREL = 1, PB_ERASER = 2;
     private static final int T_DOWN = 1, T_MOVE = 2, T_UP = 3;

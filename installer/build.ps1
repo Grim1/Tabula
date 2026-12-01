@@ -20,7 +20,13 @@ try { & cmd /c "`"$root\driver\build.bat`"" } finally { $env:PSModulePath = $sav
 if ($LASTEXITCODE) { throw 'driver build failed' }
 
 Step 'Android app (release)'
-$env:JAVA_HOME = 'C:\Program Files\Android\Android Studio1\jbr'
+# Use JAVA_HOME if set, otherwise the JDK that ships with Android Studio.
+if (-not ($env:JAVA_HOME -and (Test-Path "$env:JAVA_HOME\bin\java.exe"))) {
+    $jbr = Get-ChildItem 'C:\Program Files\Android\Android Studio*\jbr' -Directory -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $jbr) { throw 'No JDK found: set JAVA_HOME, or install Android Studio' }
+    $env:JAVA_HOME = $jbr.FullName
+}
 Push-Location "$root\android"
 try { & .\gradlew.bat assembleRelease --offline -q } finally { Pop-Location }
 if ($LASTEXITCODE) { throw 'android build failed' }

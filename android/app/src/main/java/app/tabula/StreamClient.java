@@ -27,7 +27,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 
 /**
  * Owns the TCP connection to the PC host and the hardware video decoder.
- * See PROTOCOL.md in the repository root for the message format.
+ * See docs/PROTOCOL.md for the message format.
  */
 final class StreamClient {
     static final String TAG = "Tabula";

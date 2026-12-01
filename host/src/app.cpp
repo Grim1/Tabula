@@ -2,6 +2,7 @@
 
 #include <shlobj.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <mutex>
 #include <vector>
@@ -14,7 +15,7 @@ namespace {
 std::mutex g_statusMu;
 std::string g_status = "Starting...";
 std::mutex g_logMu;
-FILE* g_logFile = nullptr;
+
 }  // namespace
 
 std::string utf8(const std::wstring& w) {
@@ -55,21 +56,32 @@ void logLine(const char* fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     std::lock_guard<std::mutex> lk(g_logMu);
-    std::fprintf(stderr, "%s\n", buf);
-    std::fflush(stderr);
-    if (!g_logFile) {
+    // Console / redirected output, only if this process actually has one (a tray app started from Explorer
+    // doesn't, and the C runtime's stderr is then unusable).
+    HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    if (err && err != INVALID_HANDLE_VALUE && GetFileType(err) != FILE_TYPE_UNKNOWN) {
+        std::fprintf(stderr, "%s\n", buf);
+        std::fflush(stderr);
+    }
+    // The log file, written with the Windows API directly (shared, so it can be read while Tabula runs).
+    static HANDLE file = INVALID_HANDLE_VALUE;
+    if (file == INVALID_HANDLE_VALUE) {
         std::wstring p = logPath();
         // Keep the log small: start over when it grows past 4 MB (the previous one is kept as .old).
         WIN32_FILE_ATTRIBUTE_DATA fa{};
         if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fa) && fa.nFileSizeLow > (4u << 20))
             MoveFileExW(p.c_str(), (p + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
-        g_logFile = _wfopen(p.c_str(), L"a");
+        file = CreateFileW(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     }
-    if (g_logFile) {
+    if (file != INVALID_HANDLE_VALUE) {
         SYSTEMTIME t;
         GetLocalTime(&t);
-        std::fprintf(g_logFile, "%02d:%02d:%02d.%03d %s\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, buf);
-        std::fflush(g_logFile);
+        char line[2100];
+        int n = std::snprintf(line, sizeof(line), "%02d:%02d:%02d.%03d %s\r\n", t.wHour, t.wMinute, t.wSecond,
+                              t.wMilliseconds, buf);
+        DWORD written = 0;
+        if (n > 0) WriteFile(file, line, (DWORD)std::min<int>(n, (int)sizeof(line) - 1), &written, nullptr);
     }
 }
 

@@ -74,6 +74,24 @@ int main(int argc, char** argv) {
     query(QDC_ALL_PATHS, all, allm);
     query(QDC_ONLY_ACTIVE_PATHS, act, actm);
     printf("active paths: %zu, all paths: %zu\n", act.size(), all.size());
+    for (auto& p : act) {
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tn{};
+        tn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tn.header.size = sizeof(tn);
+        tn.header.adapterId = p.targetInfo.adapterId;
+        tn.header.id = p.targetInfo.id;
+        DisplayConfigGetDeviceInfo(&tn.header);
+        UINT32 si = p.sourceInfo.modeInfoIdx;
+        if (si != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && si < actm.size()) {
+            auto& sm = actm[si].sourceMode;
+            printf("  active: '%ls' source %ux%u at (%d,%d), target %ux%u\n", tn.monitorFriendlyDeviceName, sm.width,
+                   sm.height, sm.position.x, sm.position.y,
+                   p.targetInfo.modeInfoIdx < actm.size()
+                       ? actm[p.targetInfo.modeInfoIdx].targetMode.targetVideoSignalInfo.activeSize.cx : 0,
+                   p.targetInfo.modeInfoIdx < actm.size()
+                       ? actm[p.targetInfo.modeInfoIdx].targetMode.targetVideoSignalInfo.activeSize.cy : 0);
+        }
+    }
     const DISPLAYCONFIG_PATH_INFO* ours = nullptr;
     for (auto& p : all) {
         std::wstring an = adapterName(p.targetInfo.adapterId);

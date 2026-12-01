@@ -85,7 +85,9 @@ Changing codec, refresh rate, quality or resolution reconnects for a second or t
 * **Nothing happens when I plug the tablet in.** Check that USB debugging is on and that you allowed this PC (step 3
   above). If the tablet has a PIN or pattern lock, unlock it: Tabula wakes the screen but can't unlock it.
 * **The new screen is in the wrong place, or text is tiny/huge.** Arrange it and set its *Scale* in
-  **Settings → System → Display**. Windows remembers it. The *Resolution* setting on the tablet also makes things larger.
+  **Settings → System → Display**. Windows remembers it. You can also pick a lower *Display resolution* for the
+  Tabula screen there (or *Resolution* in the tablet's settings): text gets larger and streaming gets lighter,
+  but the picture is a bit softer. Windows remembers that choice too, and it reconnects in a second or two.
 * **A dialog or menu in some app looks cut off on the tablet.** Some apps (e.g. some Chromium-based browsers) draw
   dialogs wrongly when monitors use different scaling. It's the app, not Tabula. Using the same *Scale* on both
   screens avoids it.

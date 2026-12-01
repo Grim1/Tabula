@@ -330,12 +330,14 @@ void runSession(SOCKET sock, const Options& cliOpt, const char* transportName) {
     auto outs = enumerateOutputs();
     int idx = -1;
     if (opt.display < 0 && opt.virtualMonitor && vmon.plug(monW, monH, opt.fps ? (unsigned)opt.fps : hello.refreshHz)) {
-        for (int i = 0; i < 80 && idx < 0; i++) {
-            outs = enumerateOutputs();
-            for (size_t k = 0; k < outs.size(); k++) {
-                const RECT& r = outs[k].desc.DesktopCoordinates;
-                if ((uint32_t)(r.right - r.left) == monW && (uint32_t)(r.bottom - r.top) == monH)
-                    idx = (int)k;
+        for (int i = 0; i < 80 && idx < 0 && !g_quit; i++) {
+            // Our monitor, by identity: Windows may run it at another resolution than we offered first (it
+            // remembers what the user picked in Display settings), and that's fine: we stream what it shows.
+            std::wstring gdi = VirtualMonitor::activeGdiName();
+            if (!gdi.empty()) {
+                outs = enumerateOutputs();
+                for (size_t k = 0; k < outs.size(); k++)
+                    if (gdi == outs[k].desc.DeviceName) idx = (int)k;
             }
             // Windows picks its own layout for a monitor set it hasn't seen before (often "Duplicate").
             // After 2 s, ask for "Extend" (same as Win+P -> Extend); Windows remembers it afterwards.
@@ -346,10 +348,13 @@ void runSession(SOCKET sock, const Options& cliOpt, const char* transportName) {
             if (idx < 0) Sleep(100);
         }
         if (idx < 0) {
-            LOG("virtual monitor did not show up as %ux%u; unplugging it again", monW, monH);
+            // Don't fall back to streaming another monitor: that shows the wrong screen on the device and hides
+            // the problem. (The fallback below is only for PCs without the driver, or --display / --no-virtual.)
+            LOG("the Tabula monitor didn't come up in Windows; unplugging it and retrying shortly");
+            setStatus("The Tabula screen didn't appear in Windows (retrying; see log)");
             vmon.close();
-            Sleep(1500);
-            outs = enumerateOutputs();
+            for (int i = 0; i < 50 && !g_quit && !g_restart; i++) Sleep(100);
+            return;
         }
     }
     if (outs.empty()) {

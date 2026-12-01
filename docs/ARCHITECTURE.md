@@ -29,7 +29,10 @@ A tray app (Windows GUI subsystem). The streaming service runs on its own thread
 2. Connects (see *Connection modes*), reads the device's HELLO (screen size, refresh rate, its settings,
    whether it can decode HEVC, its name).
 3. Asks the driver to plug in a virtual monitor with the device's mode, waits for Windows to bring it up (and
-   requests *Extend* if Windows picked another layout for a new set of monitors).
+   requests *Extend* if Windows picked another layout for a new set of monitors). The monitor is found by
+   identity (named "Tabula" on an indirect display), not by size: Windows applies the resolution the user last
+   chose for it in Display settings, and Tabula streams whatever that is. If it doesn't come up, Tabula says so
+   in the tray and retries; it only falls back to streaming an existing monitor when the driver isn't installed.
 4. Captures that monitor with Desktop Duplication, converts to NV12 on the GPU and encodes with NVENC directly
    (Media Foundation as the fallback for AMD/Intel). Encoding is capped at the device's refresh rate and always
    uses the newest frame. A still screen is re-encoded a few times to sharpen, then nothing is sent.

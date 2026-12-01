@@ -118,6 +118,17 @@ extra monitor comes from Tabula's own small Windows display driver. Details: [do
 * [Optimizations](docs/OPTIMIZATIONS.md): what was done for latency, and what was considered and why it wasn't done
 * [Wire protocol](docs/PROTOCOL.md): the messages between the PC and the device
 
+## License
+
+Tabula is free software: you can redistribute it and/or modify it under the terms of the
+**GNU General Public License, version 3** (GPL-3.0), as published by the Free Software Foundation. It comes
+with **no warranty**. See [LICENSE](LICENSE) for the full text.
+
+In short: you may use, study, change and share it. If you distribute it, changed or not, you must make the
+source available under the same license.
+
+Copyright © 2026 the Tabula contributors.
+
 ## Third-party components
 
 * **adb** (Android Debug Bridge) from Google's Android SDK Platform-Tools, Apache License 2.0. It's included in the

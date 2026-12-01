@@ -38,6 +38,7 @@ RestartApplications=no
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+LicenseFile=..\LICENSE
 
 [Tasks]
 Name: startup; Description: "Start Tabula when I sign in"

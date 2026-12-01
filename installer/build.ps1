@@ -43,7 +43,7 @@ Copy-Item "$root\android\app\build\outputs\apk\release\app-release.apk" "$stage\
 $out = "$root\driver\out"
 Copy-Item "$out\TabletDisplayDriver.dll", "$out\TabletDisplayDriver.inf", "$out\tabletdisplaydriver.cat",
           "$out\TabletDisplaySigning.cer", "$out\tdsetup.exe" "$stage\driver"
-Copy-Item "$root\README.md" $stage
+Copy-Item "$root\README.md", "$root\LICENSE" $stage
 
 Step 'Installer'
 $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new("$out\TabletDisplaySigning.cer")

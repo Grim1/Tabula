@@ -3,7 +3,9 @@
 One TCP connection over the USB cable, set up one of two ways (same messages either way):
 
 * **USB network** (rooted tablet): the tablet app listens on port 47801. The host connects to the tablet's
-  IPv6 link-local address on the RNDIS USB interface (`[fe80::…%ifindex]:47801`).
+  IPv6 link-local address on the RNDIS USB interface (`[fe80::…%ifindex]:47801`). The app only accepts
+  connections from an IPv6 link-local address on its USB network interface (`rndis*`, `usb*`, `ncm*`); anything
+  else, e.g. over Wi-Fi, is closed at once, so another device on the network can't take over the session.
 * **adb tunnel**: the Windows host listens on `127.0.0.1:47800`. `adb reverse tcp:47800 tcp:47800` makes that
   port reachable from the tablet as its own `127.0.0.1:47800`, and the app connects to it.
 

@@ -123,6 +123,26 @@ final class StreamClient {
         acceptThread.start();
     }
 
+    /**
+     * True only for the PC on the USB cable: the host connects from its IPv6 link-local address on the USB network
+     * interface (RNDIS/NCM: named rndis*, usb* or ncm* on Android). The listener itself is bound to all interfaces
+     * because the USB one only appears once the host has switched the tablet's USB mode.
+     */
+    private static boolean fromUsbLink(Socket s) {
+        java.net.InetAddress a = s.getInetAddress();
+        if (!(a instanceof java.net.Inet6Address) || !a.isLinkLocalAddress()) return false;
+        java.net.Inet6Address a6 = (java.net.Inet6Address) a;
+        java.net.NetworkInterface ni = a6.getScopedInterface();
+        try {
+            if (ni == null && a6.getScopeId() != 0) ni = java.net.NetworkInterface.getByIndex(a6.getScopeId());
+        } catch (java.net.SocketException e) {
+            return false;
+        }
+        if (ni == null) return false;
+        String n = ni.getName();
+        return n.startsWith("rndis") || n.startsWith("usb") || n.startsWith("ncm");
+    }
+
     /** Direct connections from the PC over the USB network. A new one replaces the current session. */
     private void acceptLoop() {
         while (running) {
@@ -132,6 +152,13 @@ final class StreamClient {
                 server = ss;
                 while (running) {
                     Socket s = ss.accept();
+                    if (!fromUsbLink(s)) {
+                        // Anything else (Wi-Fi, mobile data, ...) could otherwise take over the session: show its
+                        // own picture and receive the pen and touch input.
+                        Log.w(TAG, "refused connection from " + s.getRemoteSocketAddress() + " (not the USB link)");
+                        try { s.close(); } catch (IOException ignored) { }
+                        continue;
+                    }
                     s.setTcpNoDelay(true);
                     s.setReceiveBufferSize(4 << 20);
                     s.setSendBufferSize(256 << 10);

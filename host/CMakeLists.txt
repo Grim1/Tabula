@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 # The version lives here only: the code, the .exe version info and (via build.ps1) the installer use it.
-project(tabula VERSION 0.2.6 LANGUAGES CXX RC)
+project(tabula VERSION 0.2.7 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

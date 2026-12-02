@@ -128,4 +128,28 @@ from `adb shell input stylus tap` at random intervals. Tab S8+, 120 Hz, 30 taps 
 Runs differ by about 1 ms on their own. The first tap after a long pause is slower (~40 ms), because the video is
 only kept alive once pen events arrive; with a real S Pen, hovering starts it before the pen touches.
 
+### Filmed with a camera (what you'd actually see)
+
+The numbers above start when Android hands Tabula the pen event and end in a minimal test window on the PC. To
+include everything (the S Pen digitiser, Android's touch handling and a real drawing app), the tablet was filmed in
+slow motion: Pixel 8 Pro at 1/8× (240 fps, ~4.17 ms per frame), Tabula 0.2.5, Krita with a hard round brush
+(*b) Basic-1*, no pressure), Galaxy Tab S8+ at 120 Hz over the USB network, RTX 5070 Ti.
+
+| What | How it was counted | Result |
+|---|---|---|
+| Pen touches → first colour of the dot | Camera at glass level from the side: contact is the frame where the tip meets its reflection in the glass; then the first frame the dot has any colour. Counted by hand, ~10 taps. | **6 frames ≈ 25 ms** |
+| Pen touches → a line starts | Same, for short strokes. Krita needs a couple of pen samples before it draws a segment. | **8 frames ≈ 33 ms** |
+| Ink following a moving pen | Slow continuous loops. Per frame, the pen tip's position and where new ink appeared; the time shift that best maps the tip's path onto the ink's path (with a fixed offset for the camera angle) is the delay. Two clips, 193 and 362 ink samples, both with a sharp best fit at 10 frames (~2–3 px error). | **≈ 40 ms** |
+
+Each hand count is good to about ±1 frame (±4 ms). The loop result is the most precise but includes Krita's own
+stroke processing: it draws a line *between* pen samples, so the line's end always trails the newest one a little.
+
+**Your numbers will differ.** They depend on the tablet (its digitiser, decoder and display), the PC's GPU (NVENC
+with one or more encoder engines, or Media Foundation on other GPUs), the connection (USB network on rooted devices,
+the adb tunnel otherwise, which adds several ms), the refresh rate, and above all the drawing app and brush.
+
+**Repeating it:** any phone that films 240 fps works. Film from the side at glass level for taps (so contact is
+visible as the tip meeting its reflection), or from above at ~45° for loops. Step through the video one frame at a
+time (Avidemux shows frame numbers; VLC only steps forward with *E*) and count frames, then multiply by 1000 / fps.
+
 What the measurements showed along the way is in [OPTIMIZATIONS.md](OPTIMIZATIONS.md).

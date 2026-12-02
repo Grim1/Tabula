@@ -28,13 +28,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
     // pen actions / buttons, see docs/PROTOCOL.md
     private static final int PEN_HOVER = 0, PEN_DOWN = 1, PEN_MOVE = 2, PEN_UP = 3, PEN_LEAVE = 4;
     private static final int PB_BARREL = 1, PB_ERASER = 2;
-    private static final int T_DOWN = 1, T_MOVE = 2, T_UP = 3;
+    private static final int T_DOWN = 1, T_MOVE = 2, T_UP = 3, T_CANCEL = 4;
     private static final int PEN_MSG_LEN = 2 + 6 * 4 + 8;
 
     /** Hover-exit is delayed this long so pen touchdown (exit → down) doesn't flicker out of range. */
     private static final long LEAVE_DELAY_MS = 120;
     /** Finger input is ignored while the pen is near the screen and this long after (palm rejection). */
-    private static final long PALM_REJECT_MS = 400;
+    private static final long PALM_REJECT_MS = 1000;
+    /** A contact wider than this is a palm (fingertips measured ~1 mm, palm contacts 3-7 mm on the Tab S8+). */
+    private static final float PALM_MAJOR_MM = 2.4f;
+    private float palmMajorPx = Float.MAX_VALUE;  // set from the display density in onCreate
+    private boolean palmGesture;                   // the current touch gesture is a palm: ignore it until it ends
+    /** New finger contacts are held this long before reaching the PC, so a palm is rejected before it's seen. */
+    private static final long TOUCH_CONFIRM_MS = 30;
+    private final SparseArray<float[]> pendingTouches = new SparseArray<>();  // held contacts: id -> {x, y}
 
     private SurfaceView surfaceView;
     private CursorOverlay cursor;
@@ -67,6 +74,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
         // Pen and touch go straight to the socket from the UI thread (StreamClient.sendInput): allow that.
         android.os.StrictMode.setThreadPolicy(new android.os.StrictMode.ThreadPolicy.Builder(android.os.StrictMode.getThreadPolicy()).permitNetwork().build());
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        palmMajorPx = PALM_MAJOR_MM / 25.4f * getResources().getDisplayMetrics().xdpi;
         WindowManager.LayoutParams lp = getWindow().getAttributes();
         lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         // Ask for the highest refresh mode the panel offers.
@@ -408,47 +416,117 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, St
         b.putLong(tNs);
     }
 
+    /**
+     * Palm rejection. Measured on the Tab S8+: fingertips are ~0.7-1.5 mm contacts; a hand (tapped or resting)
+     * starts at ~1.8-2.1 mm, grows to 3-10 mm within 5-8 ms, often adds more contacts, and Android then cancels the
+     * gesture (ACTION_CANCEL, FLAG_CANCELED). New contacts are held for TOUCH_CONFIRM_MS so a palm is rejected before
+     * the PC sees it; anything already sent is cancelled on the PC (no click, no press-and-hold right-click) and the
+     * rest of the gesture is ignored. Touches are also ignored while the pen is near and for a second after.
+     */
     private void onTouch(View v, MotionEvent ev) {
         int am = ev.getActionMasked();
-        // Palm rejection (always on; Samsung's firmware already filters most palms while the pen is near).
+        boolean ends = am == MotionEvent.ACTION_UP || am == MotionEvent.ACTION_CANCEL;
+        if (am == MotionEvent.ACTION_DOWN) palmGesture = false;  // a new gesture starts
+        if (palmGesture) {
+            if (ends) palmGesture = false;
+            return;
+        }
+        boolean palm = am == MotionEvent.ACTION_CANCEL || (ev.getFlags() & MotionEvent.FLAG_CANCELED) != 0;
+        int fingers = 0;
+        for (int i = 0; i < ev.getPointerCount(); i++) {
+            if (ev.getToolType(i) != MotionEvent.TOOL_TYPE_FINGER) continue;
+            fingers++;
+            if (ev.getTouchMajor(i) > palmMajorPx) palm = true;
+        }
+        if (fingers >= 3) palm = true;
+        if (palm) {
+            liftAllTouches();  // cancelled: Windows drops them without a click
+            palmGesture = !ends;
+            return;
+        }
         boolean palmWindow = penInRange || SystemClock.uptimeMillis() - penLeftAt < PALM_REJECT_MS;
-        if (palmWindow && activeTouches.size() == 0) return;
+        if (palmWindow && activeTouches.size() == 0 && pendingTouches.size() == 0) return;
 
         float w = v.getWidth(), h = v.getHeight();
         int ai = ev.getActionIndex();
-        int n = ev.getPointerCount();
-        ByteBuffer b = ByteBuffer.allocate(5 + 1 + n * 13).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-        b.put((byte) StreamClient.C_TOUCH).putInt(1 + n * 13);
-        int countPos = b.position();
-        b.put((byte) 0);
-        int count = 0;
-        for (int i = 0; i < n; i++) {
+        java.util.ArrayList<float[]> out = new java.util.ArrayList<>();  // {id, state, x, y}
+        for (int i = 0; i < ev.getPointerCount(); i++) {
             if (ev.getToolType(i) != MotionEvent.TOOL_TYPE_FINGER) continue;
             int id = ev.getPointerId(i);
             int state = T_MOVE;
             if ((am == MotionEvent.ACTION_DOWN || am == MotionEvent.ACTION_POINTER_DOWN) && i == ai) state = T_DOWN;
             if ((am == MotionEvent.ACTION_UP || am == MotionEvent.ACTION_POINTER_UP) && i == ai) state = T_UP;
-            if (am == MotionEvent.ACTION_CANCEL) state = T_UP;
-            if (state != T_DOWN && activeTouches.get(id) == null) continue; // not tracked (e.g. rejected)
-            if (state == T_DOWN && palmWindow) continue;
             float x = clamp01(ev.getX(i) / w), y = clamp01(ev.getY(i) / h);
+            if (state == T_DOWN) {
+                // Held back for a moment: a palm grows past the size limit within ~5-8 ms and is rejected above
+                // before anything reaches the PC.
+                if (palmWindow) continue;
+                pendingTouches.put(id, new float[]{x, y});
+                ui.removeCallbacks(confirmTouches);
+                ui.postDelayed(confirmTouches, TOUCH_CONFIRM_MS);
+                continue;
+            }
+            float[] pend = pendingTouches.get(id);
+            if (pend != null) {
+                if (state == T_UP) {  // a tap shorter than the hold: deliver it now, down then up
+                    pendingTouches.remove(id);
+                    out.add(new float[]{id, T_DOWN, x, y});
+                    out.add(new float[]{id, T_UP, x, y});
+                } else {
+                    pend[0] = x;
+                    pend[1] = y;
+                }
+                continue;
+            }
+            if (activeTouches.get(id) == null) continue;  // not tracked (rejected)
             if (state == T_UP) activeTouches.remove(id); else activeTouches.put(id, new float[]{x, y});
-            b.putInt(id).put((byte) state).putFloat(x).putFloat(y);
-            count++;
+            out.add(new float[]{id, state, x, y});
         }
-        if (count == 0) return;
-        b.put(countPos, (byte) count);
-        sendTouchBuffer(b, count);
+        sendTouches(out);
     }
 
+    /** New finger contacts that passed the hold without turning out to be a palm: start them on the PC. */
+    private final Runnable confirmTouches = () -> {
+        java.util.ArrayList<float[]> out = new java.util.ArrayList<>();
+        for (int i = 0; i < pendingTouches.size(); i++) {
+            float[] p = pendingTouches.valueAt(i);
+            activeTouches.put(pendingTouches.keyAt(i), new float[]{p[0], p[1]});
+            out.add(new float[]{pendingTouches.keyAt(i), T_DOWN, p[0], p[1]});
+        }
+        pendingTouches.clear();
+        // Contacts already on the PC go along so Windows sees the whole set.
+        for (int i = 0; i < activeTouches.size(); i++) {
+            int id = activeTouches.keyAt(i);
+            boolean listed = false;
+            for (float[] o : out) listed |= (int) o[0] == id;
+            if (!listed) {
+                float[] p = activeTouches.valueAt(i);
+                out.add(new float[]{id, T_MOVE, p[0], p[1]});
+            }
+        }
+        sendTouches(out);
+    };
+
+    private void sendTouches(java.util.List<float[]> list) {
+        int n = list.size();
+        if (n == 0) return;
+        ByteBuffer b = ByteBuffer.allocate(5 + 1 + n * 13).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        b.put((byte) StreamClient.C_TOUCH).putInt(1 + n * 13).put((byte) n);
+        for (float[] t : list) b.putInt((int) t[0]).put((byte) (int) t[1]).putFloat(t[2]).putFloat(t[3]);
+        sendTouchBuffer(b, n);
+    }
+
+    /** Cancels every finger contact on the PC (lifted without a click), e.g. when the pen arrives or a palm is detected. */
     private void liftAllTouches() {
+        pendingTouches.clear();  // never reached the PC
+        ui.removeCallbacks(confirmTouches);
         int n = activeTouches.size();
         if (n == 0) return;
         ByteBuffer b = ByteBuffer.allocate(5 + 1 + n * 13).order(java.nio.ByteOrder.LITTLE_ENDIAN);
         b.put((byte) StreamClient.C_TOUCH).putInt(1 + n * 13).put((byte) n);
         for (int i = 0; i < n; i++) {
             float[] p = activeTouches.valueAt(i);
-            b.putInt(activeTouches.keyAt(i)).put((byte) T_UP).putFloat(p[0]).putFloat(p[1]);
+            b.putInt(activeTouches.keyAt(i)).put((byte) T_CANCEL).putFloat(p[0]).putFloat(p[1]);
         }
         activeTouches.clear();
         sendTouchBuffer(b, n);

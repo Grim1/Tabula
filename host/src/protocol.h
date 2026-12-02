@@ -28,7 +28,8 @@ enum Codec : uint32_t { CODEC_H264 = 0, CODEC_HEVC = 1 };
 enum VideoFlags : uint8_t { VF_KEY = 1, VF_CONFIG = 2, VF_INK_MARK = 0x10 };
 enum PenAction : uint8_t { PEN_HOVER = 0, PEN_DOWN = 1, PEN_MOVE = 2, PEN_UP = 3, PEN_LEAVE = 4 };
 enum PenButtons : uint8_t { PB_BARREL = 1, PB_ERASER = 2 };
-enum TouchState : uint8_t { T_DOWN = 1, T_MOVE = 2, T_UP = 3 };
+// T_CANCEL: lifted without acting on it (palm): no click, no press-and-hold right-click.
+enum TouchState : uint8_t { T_DOWN = 1, T_MOVE = 2, T_UP = 3, T_CANCEL = 4 };
 
 #pragma pack(push, 1)
 struct Hello {

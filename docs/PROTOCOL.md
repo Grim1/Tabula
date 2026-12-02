@@ -38,4 +38,4 @@ All integers and floats are little-endian.
 * pen `action`: 0 hover, 1 down, 2 move (in contact), 3 up, 4 left proximity.
 * pen `buttons`: bit 0 = barrel (side) button, bit 1 = eraser.
 * `pressure` 0..1; `tiltX`/`tiltY` in degrees (-90..90, Windows convention: +X = right, +Y = toward the user).
-* touch `state`: 1 down, 2 move, 3 up.
+* touch `state`: 1 down, 2 move, 3 up, 4 cancel (lifted without acting on it: a palm, no tap or right-click).

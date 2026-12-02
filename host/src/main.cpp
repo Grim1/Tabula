@@ -856,6 +856,13 @@ void startAppOnDevice() {
     runQuiet("adb shell am start -n app.tabula/.MainActivity >nul 2>&1");
 }
 
+// True when the Tabula app has a running process on the device (foreground or background).
+bool appIsRunning() {
+    std::string out;
+    runQuiet("adb shell pidof app.tabula 2>nul", &out);
+    return out.find_first_of("0123456789") != std::string::npos;
+}
+
 // True when adb sees a device (so installing the app makes sense).
 bool runCaptureState() {
     std::string out;
@@ -946,13 +953,29 @@ void serviceLoop(Options opt, SOCKET ls) {
     bool appLaunched = false;
     bool reverseActive = false;
     int64_t lastAdb = 0;
+    int noRootStrikes = 0;     // a single failed root check can be an adb hiccup: only believe it after 3 in a row
+    int64_t usbRetryAt = 0;    // after giving up on the USB network (auto mode), try it again from this time
+    // The app is opened once per connection, but if it isn't running at all (updated, crashed, killed) it is opened
+    // again; an app the user only sent to the background is left alone.
+    auto ensureAppRunning = [&]() {
+        if (appLaunched && appIsRunning()) return;
+        if (appLaunched) LOG("the Tabula app isn't running on the device: starting it");
+        startAppOnDevice();
+        appLaunched = true;
+    };
     while (!g_quit) {
+        if (!tryUsb && usbRetryAt && nowUs() > usbRetryAt && opt.adb && opt.transport == Options::Transport::Auto) {
+            tryUsb = true;  // give the USB network another chance (a hiccup may have made it look unavailable)
+            usbRetryAt = 0;
+        }
         if (g_restart.exchange(false)) {
             applySettings();
             tryUsb = opt.adb && opt.transport != Options::Transport::Adb;
             appLaunched = false;
             if (reverseActive) runQuiet("adb reverse --remove-all >nul 2>&1");
             reverseActive = false;
+            noRootStrikes = 0;
+            usbRetryAt = 0;
             LOG("settings changed: restarting");
         }
         if (pickDevice()) {
@@ -960,18 +983,18 @@ void serviceLoop(Options opt, SOCKET ls) {
             tryUsb = opt.adb && opt.transport != Options::Transport::Adb;
             appLaunched = false;
             reverseActive = false;
+            noRootStrikes = 0;
+            usbRetryAt = 0;
         }
         if (tryUsb) {
             UsbLink link = setupUsbLink();
             if (link.result == UsbLink::Ok) {
+                noRootStrikes = 0;
                 if (reverseActive) {  // keep the app from also connecting through the tunnel
                     runQuiet("adb reverse --remove-all >nul 2>&1");
                     reverseActive = false;
                 }
-                if (!appLaunched) {
-                    startAppOnDevice();
-                    appLaunched = true;
-                }
+                ensureAppRunning();
                 LOG("waiting for the tablet app on [%s%%%u]:%u (USB network) ...", link.tabletAddr.c_str(),
                     link.ifIndex, kDirectPort);
                 SOCKET s = INVALID_SOCKET;
@@ -985,6 +1008,13 @@ void serviceLoop(Options opt, SOCKET ls) {
                     runSession(s, opt, "USB network");
                     continue;
                 }
+                if (!appIsRunning()) {
+                    // Not a USB network problem: the app is gone (e.g. it was just updated). Start it and try again
+                    // here, instead of falling back to the slower adb tunnel and staying there.
+                    LOG("the Tabula app isn't running on the device: starting it");
+                    startAppOnDevice();
+                    continue;
+                }
                 LOG("tablet app not reachable over the USB network");
             } else if (link.result == UsbLink::NoDevice) {
                 appLaunched = false;  // unplugged: start the app again when a device shows up
@@ -995,8 +1025,14 @@ void serviceLoop(Options opt, SOCKET ls) {
                     Sleep(3000);
                     continue;
                 }
-                LOG("tablet is not rooted: using the adb tunnel");
+                if (++noRootStrikes < 3) {
+                    LOG("root check failed (%d of 3); trying the USB network again", noRootStrikes);
+                    Sleep(1000);
+                    continue;
+                }
+                LOG("tablet is not rooted: using the adb tunnel (the USB network is tried again in a minute)");
                 tryUsb = false;
+                usbRetryAt = nowUs() + 60000000;
             } else if (link.result == UsbLink::Failed) {
                 LOG("USB network setup failed%s",
                     opt.transport == Options::Transport::Usb ? "; retrying" : ": using the adb tunnel for now");
@@ -1014,10 +1050,7 @@ void serviceLoop(Options opt, SOCKET ls) {
             bool online = opt.adb && runCaptureState();
             if (!online) appLaunched = false;  // unplugged: start the app again when a device shows up
             runAdbSetup(false);
-            if (online && !appLaunched) {
-                startAppOnDevice();
-                appLaunched = true;
-            }
+            if (online) ensureAppRunning();
             reverseActive = true;
             lastAdb = nowUs();
         }

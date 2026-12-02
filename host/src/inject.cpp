@@ -167,6 +167,9 @@ void InputInjector::touch(const proto::TouchPt* pts, size_t n) {
         else if (state == proto::T_UP) {
             ti.pointerInfo.pointerFlags = POINTER_FLAG_UP;
             lifted[s] = true;
+        } else if (state == proto::T_CANCEL) {  // a palm: Windows drops it without a tap or right-click
+            ti.pointerInfo.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_CANCELED;
+            lifted[s] = true;
         } else
             ti.pointerInfo.pointerFlags = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
     }

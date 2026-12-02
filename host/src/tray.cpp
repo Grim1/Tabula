@@ -53,7 +53,7 @@ std::vector<AdbDevice> listDevices() {
 }
 
 void updateTooltip() {
-    std::wstring tip = L"Tabula\n" + wide(getStatus());
+    std::wstring tip = L"Tabula " + wide(TABULA_VERSION) + L"\n" + wide(getStatus());
     wcsncpy_s(g_nid.szTip, tip.c_str(), _TRUNCATE);
     g_nid.uFlags = NIF_TIP;
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
@@ -67,6 +67,7 @@ void addIcon() {
 void showMenu() {
     PcSettings s = PcSettings::load();
     HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, (L"Tabula " + wide(TABULA_VERSION)).c_str());  // so it's easy to find
     AppendMenuW(m, MF_STRING | MF_GRAYED, ID_STATUS, wide(getStatus()).c_str());
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
 
@@ -190,7 +191,7 @@ int runTray() {
     g_nid.uCallbackMessage = WM_TRAY;
     g_nid.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
                                     GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
-    std::wstring tip = L"Tabula\n" + wide(getStatus());
+    std::wstring tip = L"Tabula " + wide(TABULA_VERSION) + L"\n" + wide(getStatus());
     wcsncpy_s(g_nid.szTip, tip.c_str(), _TRUNCATE);
     addIcon();
 

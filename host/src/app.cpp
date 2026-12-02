@@ -64,25 +64,47 @@ void logLine(const char* fmt, ...) {
         std::fflush(stderr);
     }
     // The log file, written with the Windows API directly (shared, so it can be read while Tabula runs).
+    // Size-capped: past kLogMax it becomes tabula.log.old (replacing the previous one) and a new file starts, also
+    // while running (Tabula usually runs for days), so disk use never exceeds about twice the cap.
+    static const uint64_t kLogMax = [] {  // TD_LOG_MAX_KB overrides the cap (for testing the rotation)
+        const char* e = std::getenv("TD_LOG_MAX_KB");
+        return e && atoi(e) > 0 ? (uint64_t)atoi(e) << 10 : 4ull << 20;
+    }();
     static HANDLE file = INVALID_HANDLE_VALUE;
-    if (file == INVALID_HANDLE_VALUE) {
-        std::wstring p = logPath();
-        // Keep the log small: start over when it grows past 4 MB (the previous one is kept as .old).
-        WIN32_FILE_ATTRIBUTE_DATA fa{};
-        if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fa) && fa.nFileSizeLow > (4u << 20))
-            MoveFileExW(p.c_str(), (p + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+    static uint64_t size = 0;
+    std::wstring p = logPath();
+    auto open = [&]() {
         file = CreateFileW(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    }
-    if (file != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER sz{};
+        size = (file != INVALID_HANDLE_VALUE && GetFileSizeEx(file, &sz)) ? (uint64_t)sz.QuadPart : 0;
+    };
+    auto write = [&](const char* fmt2, const char* text) {
         SYSTEMTIME t;
         GetLocalTime(&t);
-        char line[2100];
-        int n = std::snprintf(line, sizeof(line), "%02d:%02d:%02d.%03d %s\r\n", t.wHour, t.wMinute, t.wSecond,
-                              t.wMilliseconds, buf);
+        char line[2200];
+        int n = std::snprintf(line, sizeof(line), fmt2, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
+                              t.wMilliseconds, text);
         DWORD written = 0;
-        if (n > 0) WriteFile(file, line, (DWORD)std::min<int>(n, (int)sizeof(line) - 1), &written, nullptr);
+        if (n > 0) {
+            WriteFile(file, line, (DWORD)std::min<int>(n, (int)sizeof(line) - 1), &written, nullptr);
+            size += written;
+        }
+    };
+    static const char* kLine = "%04d-%02d-%02d %02d:%02d:%02d.%03d %s\r\n";
+    if (file == INVALID_HANDLE_VALUE) {
+        WIN32_FILE_ATTRIBUTE_DATA fa{};
+        if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fa) &&
+            ((uint64_t)fa.nFileSizeHigh << 32 | fa.nFileSizeLow) > kLogMax)
+            MoveFileExW(p.c_str(), (p + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+        open();
+    } else if (size > kLogMax) {
+        CloseHandle(file);
+        MoveFileExW(p.c_str(), (p + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+        open();
+        if (file != INVALID_HANDLE_VALUE) write(kLine, "Tabula " TABULA_VERSION " (log continued; older lines are in tabula.log.old)");
     }
+    if (file != INVALID_HANDLE_VALUE) write(kLine, buf);
 }
 
 // ---------------------------------------------------------------- status

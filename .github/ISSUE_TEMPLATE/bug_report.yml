@@ -22,8 +22,8 @@ body:
     id: version
     attributes:
       label: Tabula version
-      description: The first line of the log ("Tabula 0.2.7"), or Settings → Apps → Installed apps → Tabula.
-      placeholder: "0.2.7"
+      description: The first line of the tray menu (from 0.2.8), the first line of the log, or Settings → Apps → Installed apps → Tabula.
+      placeholder: "0.2.8"
     validations:
       required: true
   - type: input

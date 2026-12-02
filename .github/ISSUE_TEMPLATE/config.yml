@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Troubleshooting tips
+    url: https://github.com/Grim1/Tabula#troubleshooting
+    about: Common problems and their fixes (connection, scaling, pen right-click, palm, lag).

@@ -1,0 +1,80 @@
+name: Bug report
+description: Something doesn't work, looks wrong or is slower than it should be.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! The details below help a lot, because Tabula behaves differently on different
+        GPUs, tablets and connections. Please check the [troubleshooting tips](https://github.com/Grim1/Tabula#troubleshooting) first.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+      placeholder: |
+        1. Plugged in the tablet
+        2. Opened Krita and drew a stroke
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Tabula version
+      description: The first line of the log ("Tabula 0.2.7"), or Settings → Apps → Installed apps → Tabula.
+      placeholder: "0.2.7"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: "Windows 11 24H2"
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: PC graphics card (GPU)
+      description: The GPU drives the video encoder, so it matters a lot.
+      placeholder: "NVIDIA RTX 4070 / AMD RX 7800 XT / Intel Arc / integrated Intel UHD"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Tablet or phone, and Android version
+      placeholder: "Samsung Galaxy Tab S8+, Android 14"
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection
+      description: 'The tray''s status line shows it, e.g. "Connected: ... - USB network".'
+      options:
+        - USB network (rooted device)
+        - adb tunnel
+        - Doesn't connect at all
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings you changed
+      description: Tray menu (Encoder, Connection, Device) and the tablet app's settings (codec, refresh rate, quality, resolution, pen only, ink preview). Leave empty if all defaults.
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        Tray menu → **Open log**, then paste the log here or drag the file in. Logs from around the time of the problem are the most useful.
+        The log contains your device's model name and serial number; remove anything you'd rather not share.
+      render: text
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?
+      description: Screenshots, a photo of the tablet, the drawing app you used, whether it happens every time, ...

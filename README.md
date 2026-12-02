@@ -75,7 +75,7 @@ Tap **Settings** on the waiting screen, or **hold volume up** while connected.
 | Refresh rate | Native (e.g. 120 Hz) or 60 Hz (less work and battery, a bit more latency) |
 | Quality | Low 20 / Standard 40 / High 60 Mbit/s |
 | Resolution | 100%, 75% or 50% (lower = larger text and icons on the PC, less work to stream) |
-| Pen only | Ignore finger touches; only the pen controls the PC |
+| Pen only | Ignore finger touches completely; only the pen controls the PC. (With it off, fingers work and palm rejection is always on.) |
 | Ink preview | Draw fresh pen strokes on the tablet itself until the PC's ink arrives |
 
 Changing codec, refresh rate, quality or resolution reconnects for a second or two.
@@ -95,7 +95,20 @@ Changing codec, refresh rate, quality or resolution reconnects for a second or t
   screens avoids it.
 * **"App install failed" in the tray status.** An older Tabula app signed differently is on the device. Uninstall
   the Tabula app on the device and plug it in again.
-* **Something else.** Tray menu → **Open log**, and include the log if you report a problem.
+* **Holding the pen still opens a right-click menu** (e.g. Krita's pop-up palette). That's Windows' *press and hold*
+  for pens. To turn it off: Start → search **Pen and Touch** → **Pen Options** → select **Press and hold** →
+  **Settings** → untick **Enable press and hold for right-clicking**.
+* **A second, small cursor appears near the pen tip.** That's Windows' pen cursor; the tablet already shows where the
+  pen is. Turn it off in **Settings → Bluetooth & devices → Pen & Windows Ink → Show cursor**.
+* **My hand on the screen still clicks or scrolls.** Palm rejection is built in, but if your drawing hand still gets
+  through (it's tuned on a Galaxy Tab S8+), turn on **Pen only** in the tablet's settings.
+* **Pen strokes lag more than usual.** Check the tray's status line: a rooted device should say *USB network*. The
+  *adb tunnel* works with any device but is noticeably slower.
+* **The tablet is plugged in for hours.** Keeping a battery at 100% while it's charging wears it out faster. On
+  Samsung devices turn on **Settings → Battery → Protect battery** (stops at 85%; the name differs a little between
+  One UI versions); other brands have similar options.
+* **Something else.** Tray menu → **Open log**, and include the log if you
+  [report a problem](https://github.com/Grim1/Tabula/issues/new/choose).
 
 ## Uninstall
 
